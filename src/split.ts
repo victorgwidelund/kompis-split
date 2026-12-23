@@ -79,6 +79,10 @@ export function simplifyDebts(participants: Participant[], expenses: Expense[], 
     balances.set(payment.toId, (balances.get(payment.toId) || 0) - payment.amountCents);
   }
 
+  return settleBalances(balances);
+}
+
+export function settleBalances(balances: Map<number, number>) {
   const debtors = [];
   const creditors = [];
   for (const [id, balance] of balances) {

@@ -78,6 +78,9 @@ services:
       RECEIPT_INFERENCE_ALLOWED_HOSTS: receipt-inference
       RECEIPT_INFERENCE_TIMEOUT_MS: "${RECEIPT_INFERENCE_TIMEOUT_MS:-15000}"
       RECEIPT_NORMALIZED_FALLBACK: "false"
+      # Optional: our own Ollama as a second opinion on receipts that do not add up. Empty means off.
+      RECEIPT_ASSIST_URL: "${RECEIPT_ASSIST_URL:-}"
+      RECEIPT_ASSIST_MODEL: "${RECEIPT_ASSIST_MODEL:-gemma4:12b}"
       RECEIPT_OCR_WORKERS: "${RECEIPT_OCR_WORKERS:-1}"
       VAPID_PUBLIC_KEY: "${VAPID_PUBLIC_KEY:-}"
       VAPID_PRIVATE_KEY: "${VAPID_PRIVATE_KEY:-}"

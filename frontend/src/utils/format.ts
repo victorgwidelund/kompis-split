@@ -7,6 +7,10 @@ export function formatMoney(ore: number): string {
   return money.format((Number(ore) || 0) / 100).replace("SEK", "kr");
 }
 
+export function formatPercent(value: number): string {
+  return `${value.toLocaleString("sv-SE", { maximumFractionDigits: 2 })} %`;
+}
+
 export function kronorToOre(value: FormDataEntryValue | string | number): number {
   const normalized = String(value).trim().replace(",", ".");
   return Math.round(Number(normalized || 0) * 100);

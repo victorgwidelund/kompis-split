@@ -448,6 +448,32 @@ export async function applyMigrations(): Promise<void> {
       "INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
       [13, "push-notifications"],
     );
+    // Per-group choices. Partial payments default to TRUE because recording a smaller amount always
+    // worked. Interest is off unless a group has a period: each on/off is a dated row, so switching it
+    // off keeps what has already accrued and switching it on never reaches backwards. The rate is
+    // dated for the same reason -- a new rate must not change interest people have already paid.
+    // Seed: SBAB's ordinary savings account with free withdrawals, 1.45 % in December 2026.
+    await client.query(`
+      ALTER TABLE trips ADD COLUMN IF NOT EXISTS allow_partial_payments BOOLEAN NOT NULL DEFAULT TRUE;
+      CREATE TABLE IF NOT EXISTS trip_interest_periods (
+        id BIGSERIAL PRIMARY KEY,
+        trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+        started_on DATE NOT NULL,
+        ended_on DATE,
+        CHECK(ended_on IS NULL OR ended_on >= started_on)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_trip_interest_periods_open ON trip_interest_periods(trip_id) WHERE ended_on IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_trip_interest_periods_trip ON trip_interest_periods(trip_id);
+      CREATE TABLE IF NOT EXISTS savings_rates (
+        valid_from DATE PRIMARY KEY,
+        rate_percent NUMERIC(5,2) NOT NULL CHECK(rate_percent BETWEEN 0 AND 20)
+      );
+      INSERT INTO savings_rates (valid_from, rate_percent) VALUES ('2026-01-01', 1.45) ON CONFLICT DO NOTHING;
+    `);
+    await client.query(
+      "INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
+      [14, "partial-payments-and-interest"],
+    );
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");

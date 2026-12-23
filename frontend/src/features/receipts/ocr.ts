@@ -1,4 +1,4 @@
-import type { OcrAiStatus } from "../../types/models";
+import type { OcrAiStatus, OcrResponse } from "../../types/models";
 import { validateOriginalReceiptFile } from "./imagePrep";
 
 export const acceptedReceiptImages = ["image/jpeg", "image/png", "image/webp"];
@@ -23,6 +23,13 @@ export function scanFailureMessage(caught: unknown, timedOut: boolean): string {
   if (timedOut) return "Kvittoanalysen tog för lång tid.";
   if (caught instanceof TypeError || (caught instanceof Error && caught.name === "AbortError")) return "Kvittot kunde inte skickas – kontrollera uppkopplingen.";
   return caught instanceof Error ? caught.message : "Kvittot kunde inte läsas.";
+}
+
+// What the person should do next. "review" means the AI read a photo the OCR could not back up fully.
+export function receiptReviewHint(payload: Pick<OcrResponse, "needsReview" | "assist">, fallback: string): string {
+  if (payload.assist?.status === "review") return " Kvittot var svårläst. Summan stämmer, men jämför raderna med kvittot.";
+  if (payload.assist?.status === "verified" && !payload.needsReview) return ` Kvittot lästes en extra gång och summan stämmer.${fallback}`;
+  return payload.needsReview ? " Raderna stämmer inte med totalen – kontrollera dem extra noga." : fallback;
 }
 
 export function receiptAiStatus(ai?: OcrAiStatus): string {

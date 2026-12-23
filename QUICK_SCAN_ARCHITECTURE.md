@@ -69,6 +69,18 @@ to the engine, permits a bounded queue, and returns 429 when saturated. Tesserac
 local outage fallback. A speculative legacy VLM is never started when `RECEIPT_INFERENCE_URL` is
 configured, as it is in Compose.
 
+### Optional second opinion (v1.34.0)
+
+With `RECEIPT_ASSIST_URL` set, `src/receipt-assist.ts` asks a vision model on our own Ollama, but only
+for receipts whose rows do not add up to the total. This differs from the rejected parallel/fallback VLM
+designs above: the common path is unchanged, and the model never decides anything. Its answer is used
+only when the rows add up to a printed total and the names are found in the OCR text; dates always come
+from the rules. A second attempt, which has been told the target sum, must be fully backed by the OCR
+text, because the model was seen inventing a row ("Totalt 1000") to reach a requested sum. Anything not
+fully backed is shown with a request to compare the rows. On the 48 schema-v2 development images item
+recall went from 83.9 % to 86.7 % and arithmetic consistency from 70.8 % to 83.3 %, with no additional
+hallucinated rows. If Ollama is unreachable the rules' answer is returned as before.
+
 The internal schema uses integer öre and explicit nulls: receipt merchant/date/time/number/currency,
 items, subtotal, discounts, VAT, pant, payments and total; items retain raw/normalized name, kind,
 quantity/unit, unit price, line total, weight, multipack, discount, pant, OCR confidence and source-line

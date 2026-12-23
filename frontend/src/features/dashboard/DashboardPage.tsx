@@ -45,7 +45,7 @@ export function DashboardPage({ user, dashboard, quickTabs, categories, onNaviga
     finally { setReminding(false); }
   };
   const firstName = user.name.split(/\s+/)[0];
-  const balanceCard = <article className="hero-stat forest home-balance-card"><span className="stat-icon">↗</span><p>Ditt nettosaldo</p><strong className={net < 0 ? "negative" : ""}>{formatMoney(Math.abs(net))}</strong><small>{net > 0 ? "Du får tillbaka totalt" : net < 0 ? "Du är skyldig totalt" : "Du ligger jämnt"}</small>{net > 0 && <button type="button" className="stat-cta" disabled={reminding} onClick={() => void remindUnpaid()} title="Skicka en påminnelse via mail och push till alla som är skyldiga dig pengar">{reminding ? "Skickar…" : "🔔 Påminn om obetalt"}</button>}</article>;
+  const balanceCard = <article className="hero-stat forest home-balance-card"><span className="stat-icon">↗</span><p>Ditt nettosaldo</p><strong className={net < 0 ? "negative" : ""}>{formatMoney(Math.abs(net))}</strong><small>{net > 0 ? "Du får tillbaka totalt" : net < 0 ? "Du är skyldig totalt" : "Du ligger jämnt"}</small>{dashboard.remindableCents > 0 && <button type="button" className="stat-cta" disabled={reminding} onClick={() => void remindUnpaid()} title="Skicka en påminnelse via mail och push till alla som är skyldiga dig pengar">{reminding ? "Skickar…" : "🔔 Påminn om obetalt"}</button>}</article>;
 
   if (isMobile) {
     return <section className="home-dashboard mobile-home">

@@ -5,6 +5,17 @@ export interface NewsEntry { id: string; date: string; title: string; items: str
 
 export const newsEntries: NewsEntry[] = [
   {
+    id: "2026-12-23-betala-en-del",
+    date: "23 december 2026",
+    title: "Betala en del, och smartare kvitton",
+    items: [
+      "Har du inte råd med allt på en gång? Tryck på Betala en del under Gör upp. Resten ligger kvar som skuld.",
+      "Gruppens ägare kan slå på ränta under Inställningar. Då växer gamla skulder som pengar på ett sparkonto. De första 30 dagarna är alltid räntefria.",
+      "Kvittoläsningen klarar många fler sorters kvitton, till exempel från ICA, Coop och Systembolaget, och räknar efter att raderna stämmer med totalen.",
+      "Knappen Påminn om obetalt går att trycka på igen, var du än trycker.",
+    ],
+  },
+  {
     id: "2026-11-11-farger",
     date: "11 november 2026",
     title: "Grönvitt hela vägen 💚",

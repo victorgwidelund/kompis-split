@@ -3,8 +3,8 @@ import { api } from "../../api/client";
 import { Avatar } from "../../components/Avatar";
 import { DialogHeader, Modal } from "../../components/Modal";
 import type { Category, InvitationResult, Trip, User } from "../../types/models";
-import { copyText } from "../../utils/browser";
-import { formatDate } from "../../utils/format";
+import { copyText, swishPaymentUrl } from "../../utils/browser";
+import { formatDate, formatMoney, formatPercent, kronorToOre } from "../../utils/format";
 import type { PaymentPreset } from "./TripPage";
 
 export function InviteDialog({ open, tripId, onClose, notify }: { open: boolean; tripId: number; onClose: () => void; notify: (message: string) => void }) {
@@ -59,8 +59,37 @@ export function CategoryDialog({ open, categories, user, onClose, onChanged, not
 }
 
 export function PaymentDialog({ open, trip, preset, onClose, onSaved }: { open: boolean; trip: Trip; preset: PaymentPreset | null; onClose: () => void; onSaved: () => Promise<void> }) {
-  const [error, setError] = useState(""); const [busy, setBusy] = useState(false); if (!preset) return null;
-  const person = (id: number) => trip.participants.find((item) => item.id === id)?.name || "Okänd";
+  const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
+  const toText = (cents: number) => (cents / 100).toFixed(2).replace(".", ",");
+  const [amount, setAmount] = useState(preset && !preset.partial ? toText(preset.amountCents) : "");
+  if (!preset) return null;
+  const person = (id: number) => trip.participants.find((item) => item.id === id);
+  const receiver = person(preset.toId);
+  const amountCents = kronorToOre(amount);
+  const remainingCents = preset.amountCents - amountCents;
+  const swish = receiver?.swishPhone && amountCents > 0 ? swishPaymentUrl(receiver.swishPhone, amountCents, trip.name) : "";
   const submit = async (event: React.FormEvent<HTMLFormElement>) => { event.preventDefault(); if (busy) return; setError(""); setBusy(true); try { await api(`/api/trips/${trip.id}/payments`, { method: "POST", body: { ...Object.fromEntries(new FormData(event.currentTarget)), fromId: preset.fromId, toId: preset.toId } }); await onSaved(); onClose(); } catch (caught) { setError(caught instanceof Error ? caught.message : "Kunde inte registrera betalningen"); } finally { setBusy(false); } };
-  return <Modal open={open} onClose={onClose}><form onSubmit={submit}><DialogHeader eyebrow="Betalningen skickad?" title="Registrera betalning" onClose={onClose} /><p className="payment-route">{person(preset.fromId)} → {person(preset.toId)}</p><label>Belopp (SEK)<input name="amount" type="text" inputMode="decimal" defaultValue={(preset.amountCents / 100).toFixed(2).replace(".", ",")} required /></label><label>Anteckning<input name="note" maxLength={120} placeholder="Swish-betalning" /></label><p className="form-error" role="alert">{error}</p><button className="button primary wide" type="submit" disabled={busy}>{busy ? "Registrerar…" : "Markera som betald"} <span>✓</span></button></form></Modal>;
+  return <Modal open={open} onClose={onClose}><form onSubmit={submit}><DialogHeader eyebrow={preset.partial ? "Betala det du kan" : "Betalningen skickad?"} title={preset.partial ? "Betala en del" : "Registrera betalning"} onClose={onClose} /><p className="payment-route">{person(preset.fromId)?.name || "Okänd"} → {receiver?.name || "Okänd"}</p>
+    {preset.partial && <div className="partial-choices" role="group" aria-label="Välj en del av skulden">{[25, 50, 75].map((percent) => { const part = Math.round(preset.amountCents * percent / 100); return <button className="button ghost small-button" type="button" key={percent} aria-pressed={amountCents === part} onClick={() => setAmount(toText(part))}>{percent} %</button>; })}</div>}
+    <label>Belopp (SEK)<input name="amount" type="text" inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value.replace(/[^\d.,]/g, ""))} readOnly={!trip.allowPartialPayments} required />{amountCents > 0 && remainingCents > 0 ? <small>Kvar att betala efteråt: {formatMoney(remainingCents)}</small> : preset.partial ? <small>Hela skulden är {formatMoney(preset.amountCents)}</small> : null}</label>
+    <label>Anteckning<input name="note" maxLength={120} placeholder="Swish-betalning" /></label><p className="form-error" role="alert">{error}</p>
+    {preset.partial && swish && <button className="button ghost wide partial-swish" type="button" onClick={() => { location.href = swish; }}>Öppna Swish med {formatMoney(amountCents)}</button>}
+    <button className="button primary wide" type="submit" disabled={busy}>{busy ? "Registrerar…" : "Markera som betald"} <span>✓</span></button></form></Modal>;
+}
+
+export function TripSettingsDialog({ open, trip, onClose, onSaved, notify }: { open: boolean; trip: Trip; onClose: () => void; onSaved: () => Promise<void>; notify: (message: string) => void }) {
+  const [partial, setPartial] = useState(trip.allowPartialPayments); const [interest, setInterest] = useState(trip.interest.enabled);
+  const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault(); if (busy) return; setError(""); setBusy(true);
+    try { await api(`/api/trips/${trip.id}/settings`, { method: "PATCH", body: { allowPartialPayments: partial, interestEnabled: interest } }); await onSaved(); notify("Inställningarna sparades"); onClose(); }
+    catch (caught) { setError(caught instanceof Error ? caught.message : "Kunde inte spara inställningarna"); }
+    finally { setBusy(false); }
+  };
+  const example = Math.round(100_000 * trip.interest.ratePercent / 100);
+  return <Modal open={open} onClose={onClose}><form onSubmit={submit}><DialogHeader eyebrow={trip.name} title="Gruppens inställningar" onClose={onClose} />
+    <label className="setting-row"><input type="checkbox" checked={partial} onChange={(event) => setPartial(event.target.checked)} /><span><strong>Tillåt delbetalningar</strong><small>Den som inte kan betala allt på en gång kan betala en del. Resten ligger kvar som skuld.</small></span></label>
+    <label className="setting-row"><input type="checkbox" checked={interest} onChange={(event) => setInterest(event.target.checked)} /><span><strong>Ränta på skulder</strong><small>Skulden växer med {formatPercent(trip.interest.ratePercent)} per år, som på ett sparkonto: ungefär {formatMoney(example)} om året på 1 000 kr. Räntan går till den som har lagt ut pengarna. De första {trip.interest.graceDays} dagarna är alltid räntefria.</small></span></label>
+    <p className="muted">Alla i gruppen får en notis när räntan slås på eller av. Stänger du av den slutar skulderna växa, men ränta som redan har lagts på ligger kvar.</p>
+    <p className="form-error" role="alert">{error}</p><button className="button primary wide" type="submit" disabled={busy}>{busy ? "Sparar…" : "Spara"}</button></form></Modal>;
 }

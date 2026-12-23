@@ -61,6 +61,7 @@ export interface DashboardResponse {
   trips: TripSummary[];
   recentExpenses: RecentExpense[];
   contacts: User[];
+  remindableCents: number;
 }
 
 export interface Participant {
@@ -120,6 +121,7 @@ export interface Settlement {
   fromId: number;
   toId: number;
   amountCents: number;
+  interestCents: number;
 }
 
 export interface Trip {
@@ -136,6 +138,8 @@ export interface Trip {
   payments: Payment[];
   balances: Record<string, number>;
   settlements: Settlement[];
+  allowPartialPayments: boolean;
+  interest: { enabled: boolean; ratePercent: number; graceDays: number };
   totalCents: number;
 }
 
@@ -223,6 +227,7 @@ export interface OcrResponse {
   source: string;
   confidence?: number;
   needsReview?: boolean;
+  assist?: { status: string; durationMs: number };
   ai?: OcrAiStatus;
   receipt?: {
     merchant: string | null; date: string | null; time: string | null; receiptNumber: string | null;
@@ -292,6 +297,7 @@ export interface AdminResponse {
   }>;
   bugReports: BugReport[];
   emailSettings: EmailSettings;
+  savingsRatePercent: number;
 }
 
 export interface BugReport {

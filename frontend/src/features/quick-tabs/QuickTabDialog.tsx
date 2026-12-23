@@ -3,7 +3,7 @@ import { api, upload } from "../../api/client";
 import { DialogHeader, Modal } from "../../components/Modal";
 import type { InvitationResult, OcrResponse, QuickTab, OcrSuggestionItem } from "../../types/models";
 import { kronorToOre, formatMoney } from "../../utils/format";
-import { receiptAiStatus, scanFailureMessage, scanTimeout, validateReceiptImage } from "../receipts/ocr";
+import { receiptAiStatus, receiptReviewHint, scanFailureMessage, scanTimeout, validateReceiptImage } from "../receipts/ocr";
 import { prepareReceiptFile } from "../receipts/imagePrep";
 
 type EditableItem = { key: string; name: string; quantity: string; amount: string };
@@ -50,7 +50,7 @@ export function QuickTabDialog({ open, onClose, onCreated, notify }: { open: boo
       setValues((current) => ({ ...current, name: suggestion.title ? `Nota på ${suggestion.title}` : current.name, merchant: suggestion.title || current.merchant, receiptDate: suggestion.expenseDate || current.receiptDate, total: total || current.total }));
       const engine = payload.source === "rapidocr" ? "lokal dokument-OCR" : "lokal reserv-OCR";
       setStatusClass(payload.needsReview ? "warning" : "success");
-      setStatus(rows.length ? `${rows.length} kvittorader hittades med ${engine}.${receiptAiStatus(payload.ai)}${payload.needsReview ? " Summorna skiljer sig – kontrollera raderna extra noga." : " Kontrollera namn, antal och summor."}` : "Inga säkra rader hittades. Lägg till rätterna manuellt.");
+      setStatus(rows.length ? `${rows.length} kvittorader hittades med ${engine}.${receiptAiStatus(payload.ai)}${receiptReviewHint(payload, " Kontrollera namn, antal och summor.")}` : "Inga säkra rader hittades. Lägg till rätterna manuellt.");
     } catch (caught) {
       if ((controller.signal.aborted && !timeout.expired()) || generation !== scanGeneration.current) return;
       setStatusClass("warning"); setStatus(`${scanFailureMessage(caught, timeout.expired())} Du kan fortfarande fylla i raderna manuellt.`);

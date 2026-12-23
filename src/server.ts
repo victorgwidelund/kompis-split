@@ -11,7 +11,8 @@ import { closeDatabase, databaseReady, db } from "./database.js";
 import { EmailError, emailSettingsStatus, saveEmailSettings, sendMail } from "./email.js";
 import { closeReceiptOcr, maxReceiptInputPixels, normalizeAvatarImage, normalizeReceiptImage, receiptInferenceReady, recognizeReceipt } from "./receipt-ocr.js";
 import { ocrBenchmarkAvailable, runOcrBenchmarkImage, runOcrBenchmarkParser, type OcrBenchmarkReport } from "./ocr-benchmark.js";
-import { allocateItemQuantities, calculateShares, simplifyDebts } from "./split.js";
+import { balancesWithInterest, interestGraceDays, toStockholmDate } from "./interest.js";
+import { allocateByWeights, allocateItemQuantities, calculateShares, simplifyDebts } from "./split.js";
 import { sendPushToUser, vapidPublicKey } from "./push.js";
 
 const scrypt = promisify(scryptCallback);
@@ -349,6 +350,43 @@ async function assertTripParticipant(tripId: number, participantId: number) {
   if (!person) throw new Error("En vald deltagare tillhör inte gruppen");
 }
 
+async function savingsRates() {
+  return (await db.prepare("SELECT valid_from, rate_percent FROM savings_rates ORDER BY valid_from").all<any>())
+    .map((row) => ({ validFrom: row.valid_from as string, ratePercent: Number(row.rate_percent) }));
+}
+
+function currentSavingsRate(rates: Array<{ validFrom: string; ratePercent: number }>) {
+  const today = toStockholmDate(new Date());
+  return rates.filter((rate) => rate.validFrom <= today).at(-1)?.ratePercent ?? 0;
+}
+
+// The one place that turns a group's ledger rows into balances and settlements, so the group page,
+// the dashboard, payment validation and reminders can never disagree about what is owed.
+async function tripTotals(trip: any, participantIds: number[], expenseRows: any[], sharesByExpense: Map<number, any[]>, paymentRows: any[]) {
+  const participants = participantIds.map((id) => ({ id }));
+  const expenses = expenseRows.map((row) => ({
+    payerId: row.payer_id, amountCents: row.amount_cents, expenseDate: row.expense_date as string | null, registeredOn: toStockholmDate(row.created_at),
+    shares: (sharesByExpense.get(row.id) || []).map((share) => ({ participantId: share.participant_id, amountCents: share.amount_cents })),
+  }));
+  const payments = paymentRows.map((row) => ({ fromId: row.from_id, toId: row.to_id, amountCents: row.amount_cents, paidOn: toStockholmDate(row.paid_at) }));
+  const periods = (await db.prepare("SELECT started_on, ended_on FROM trip_interest_periods WHERE trip_id = ? ORDER BY id").all<any>(trip.id))
+    .map((row) => ({ startedOn: row.started_on as string, endedOn: row.ended_on as string | null }));
+  const interestEnabled = periods.some((period) => !period.endedOn);
+  if (!periods.length) {
+    const totals = simplifyDebts(participants, expenses, payments);
+    return { balances: totals.balances, interestEnabled, settlements: totals.settlements.map((item) => ({ ...item, interestCents: 0 })) };
+  }
+  // An archived group is frozen: nobody can record a payment there, so it stops accruing too.
+  const totals = balancesWithInterest({ participants, expenses, payments, periods, rates: await savingsRates(), today: toStockholmDate(trip.archived_at || new Date()) });
+  const interestBySettlement = new Map<object, number>();
+  for (const { id } of participants) {
+    const own = totals.settlements.filter((item) => item.fromId === id);
+    if (!own.length) continue;
+    allocateByWeights(totals.owedInterest[id] || 0, own.map((item) => item.amountCents)).forEach((cents, index) => interestBySettlement.set(own[index]!, cents));
+  }
+  return { balances: totals.balances, interestEnabled, settlements: totals.settlements.map((item) => ({ ...item, interestCents: interestBySettlement.get(item) || 0 })) };
+}
+
 async function loadTrip(id: number, userId: number) {
   const trip = await db.prepare("SELECT * FROM trips WHERE id = ?").get<any>(id);
   if (!trip || trip.deleted_at || Boolean(trip.is_demo) !== inDemoMode()) return null;
@@ -393,11 +431,13 @@ async function loadTrip(id: number, userId: number) {
     id: payment.id, fromId: payment.from_id, toId: payment.to_id, amountCents: payment.amount_cents,
     note: payment.note, paidAt: payment.paid_at, createdBy: payment.created_by,
   }));
-  const totals = simplifyDebts(participants, expenses, payments);
+  const totals = await tripTotals(trip, participants.map((person) => person.id), expenseRows, sharesByExpense, paymentRows);
   return {
     id: trip.id, name: trip.name, startDate: trip.start_date, endDate: trip.end_date,
     createdAt: trip.created_at, archivedAt: trip.archived_at, deletedAt: trip.deleted_at, role, participants, expenses, payments,
     balances: totals.balances, settlements: totals.settlements,
+    allowPartialPayments: Boolean(trip.allow_partial_payments),
+    interest: { enabled: totals.interestEnabled, ratePercent: currentSavingsRate(await savingsRates()), graceDays: interestGraceDays },
     totalCents: expenses.reduce((sum, expense) => sum + expense.amountCents, 0),
   };
 }
@@ -442,7 +482,10 @@ async function dashboard(userId: number) {
     WHERE c.owner_user_id = ? AND u.is_disabled = FALSE
     ORDER BY lower(u.display_name)
   `).all<any>(userId)).map(publicUser);
-  return { trips, recentExpenses, contacts };
+  // What a reminder would actually ask for. The net balance is not a substitute: it hides money owed
+  // to you as soon as you owe more somewhere else, and it knows nothing about quick tabs.
+  const remindableCents = (await unpaidRemindersFor(userId)).reduce((sum, debtor) => sum + debtor.items.reduce((total, item) => total + item.amountCents, 0), 0);
+  return { trips, recentExpenses, contacts, remindableCents: demoMode ? 0 : remindableCents };
 }
 
 async function statistics(userId: number) {
@@ -587,7 +630,7 @@ async function adminOverview() {
     stats: {
       userCount: Number(stats.user_count), activeUserCount: Number(stats.active_user_count),
       activeTripCount: Number(stats.active_trip_count), tripCount: Number(stats.trip_count), deletedTripCount: Number(stats.deleted_trip_count), totalCents: Number(stats.total_cents),
-    }, users, trips, quickTabs, activity, bugReports, emailSettings: await emailSettingsStatus(),
+    }, users, trips, quickTabs, activity, bugReports, emailSettings: await emailSettingsStatus(), savingsRatePercent: currentSavingsRate(await savingsRates()),
   };
 }
 
@@ -614,37 +657,32 @@ async function unpaidRemindersFor(creditorUserId: number, scopeTripId?: number) 
 
   const trips = scopeTripId
     ? await db.prepare(`
-        SELECT DISTINCT t.id, t.name FROM trips t
+        SELECT DISTINCT t.id, t.name, t.archived_at FROM trips t
         JOIN participants p ON p.trip_id = t.id
         WHERE t.deleted_at IS NULL AND t.is_demo = FALSE AND p.user_id = ? AND t.id = ?
       `).all<any>(creditorUserId, scopeTripId)
     : await db.prepare(`
-        SELECT DISTINCT t.id, t.name FROM trips t
+        SELECT DISTINCT t.id, t.name, t.archived_at FROM trips t
         JOIN participants p ON p.trip_id = t.id
         WHERE t.deleted_at IS NULL AND t.is_demo = FALSE AND p.user_id = ?
       `).all<any>(creditorUserId);
   for (const trip of trips) {
     const participantRows = await db.prepare("SELECT id, name, user_id FROM participants WHERE trip_id = ?").all<any>(trip.id);
-    const expenseRows = await db.prepare("SELECT id, payer_id, amount_cents FROM expenses WHERE trip_id = ? AND voided_at IS NULL").all<any>(trip.id);
+    const expenseRows = await db.prepare("SELECT id, payer_id, amount_cents, expense_date, created_at FROM expenses WHERE trip_id = ? AND voided_at IS NULL").all<any>(trip.id);
     const shareRows = expenseRows.length
       ? await db.prepare("SELECT expense_id, participant_id, amount_cents FROM expense_shares WHERE expense_id = ANY(?)").all<any>(expenseRows.map((row) => row.id))
       : [];
     const sharesByExpense = new Map<number, any[]>();
     for (const share of shareRows) { const list = sharesByExpense.get(share.expense_id) || []; list.push(share); sharesByExpense.set(share.expense_id, list); }
-    const expenses = expenseRows.map((row) => ({
-      payerId: row.payer_id, amountCents: row.amount_cents,
-      shares: (sharesByExpense.get(row.id) || []).map((share) => ({ participantId: share.participant_id, amountCents: share.amount_cents })),
-    }));
-    const paymentRows = await db.prepare("SELECT from_id, to_id, amount_cents FROM payments WHERE trip_id = ? AND voided_at IS NULL").all<any>(trip.id);
-    const payments = paymentRows.map((row) => ({ fromId: row.from_id, toId: row.to_id, amountCents: row.amount_cents }));
-    const { settlements } = simplifyDebts(participantRows.map((row) => ({ id: row.id })), expenses, payments);
+    const paymentRows = await db.prepare("SELECT from_id, to_id, amount_cents, paid_at FROM payments WHERE trip_id = ? AND voided_at IS NULL").all<any>(trip.id);
+    const { settlements } = await tripTotals(trip, participantRows.map((row) => row.id), expenseRows, sharesByExpense, paymentRows);
     if (!settlements.length) continue;
     const byId = new Map(participantRows.map((row) => [row.id, row]));
     for (const settlement of settlements) {
       const creditor = byId.get(settlement.toId);
       if (Number(creditor?.user_id) !== creditorUserId) continue;
       const debtor = byId.get(settlement.fromId);
-      await addItem(debtor?.user_id ? Number(debtor.user_id) : null, `${trip.name} — till dig`, settlement.amountCents);
+      await addItem(debtor?.user_id ? Number(debtor.user_id) : null, `${trip.name} — till dig${settlement.interestCents ? ` (varav ${formatSek(settlement.interestCents)} ränta)` : ""}`, settlement.amountCents);
     }
   }
 
@@ -1016,7 +1054,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
   if (user?.demo_mode && [
     /^\/api\/users\/search$/, /^\/api\/contacts$/, /^\/api\/admin$/, /^\/api\/admin\/users\/\d+$/,
     /^\/api\/admin\/quick-tabs\/\d+$/, /^\/api\/admin\/bug-reports(\/.*)?$/,
-    /^\/api\/admin\/email-settings(\/.*)?$/, /^\/api\/admin\/ocr-benchmark(\/.*)?$/, /^\/api\/remind-unpaid$/,
+    /^\/api\/admin\/email-settings(\/.*)?$/, /^\/api\/admin\/savings-rate$/, /^\/api\/admin\/ocr-benchmark(\/.*)?$/, /^\/api\/remind-unpaid$/,
     /^\/api\/friend-invitations$/, /^\/api\/trips\/\d+\/invitations$/, /^\/api\/quick-tabs\/\d+\/invitations$/,
   ].some((pattern) => pattern.test(url.pathname))) {
     throw new HttpError(403, "Den här funktionen är inte tillgänglig i demoläge");
@@ -1298,6 +1336,16 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
   if (request.method === "GET" && url.pathname === "/api/admin") {
     requireAdmin(user);
     return json(response, 200, await adminOverview());
+  }
+  if (request.method === "POST" && url.pathname === "/api/admin/savings-rate") {
+    requireAdmin(user);
+    const text = String((await readJson(request)).ratePercent ?? "").trim().replace(",", ".");
+    const ratePercent = Math.round(Number(text) * 100) / 100;
+    if (!text || !Number.isFinite(ratePercent) || ratePercent < 0 || ratePercent > 20) throw new Error("Ange en ränta mellan 0 och 20 procent");
+    // Applies from today on; nights that have already passed keep the rate they had.
+    await db.prepare("INSERT INTO savings_rates (valid_from, rate_percent) VALUES (?, ?) ON CONFLICT (valid_from) DO UPDATE SET rate_percent = EXCLUDED.rate_percent").run(toStockholmDate(new Date()), ratePercent);
+    await audit(user.id, null, "admin.savings_rate.updated", "savings_rate", null, { ratePercent });
+    return json(response, 200, { savingsRatePercent: currentSavingsRate(await savingsRates()) });
   }
   if (request.method === "GET" && url.pathname === "/api/admin/email-settings") {
     requireAdmin(user);
@@ -1732,6 +1780,33 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     const trip = await loadTrip(Number(match[1]), user.id);
     return trip ? json(response, 200, { trip }) : json(response, 404, { error: "Gruppen finns inte" });
   }
+  match = url.pathname.match(/^\/api\/trips\/(\d+)\/settings$/);
+  if (request.method === "PATCH" && match) {
+    const tripId = Number(match[1]); await requireAccess(tripId, user.id, ["owner", "admin"]); await requireActiveTrip(tripId);
+    const body = await readJson(request);
+    const today = toStockholmDate(new Date());
+    const interestChanged = await db.transaction(async () => {
+      await db.prepare("SELECT id FROM trips WHERE id = ? FOR UPDATE").get(tripId);
+      if (typeof body.allowPartialPayments === "boolean") await db.prepare("UPDATE trips SET allow_partial_payments = ? WHERE id = ?").run(body.allowPartialPayments, tripId);
+      const open = await db.prepare("SELECT id FROM trip_interest_periods WHERE trip_id = ? AND ended_on IS NULL").get<any>(tripId);
+      const changed = typeof body.interestEnabled === "boolean" && body.interestEnabled !== Boolean(open);
+      if (changed && open) await db.prepare("UPDATE trip_interest_periods SET ended_on = ? WHERE id = ?").run(today, open.id);
+      if (changed && !open) await db.prepare("INSERT INTO trip_interest_periods (trip_id, started_on) VALUES (?, ?)").run(tripId, today);
+      await audit(user.id, tripId, "trip.settings.updated", "trip", tripId, { allowPartialPayments: body.allowPartialPayments, interestEnabled: body.interestEnabled });
+      return changed;
+    });
+    const updatedTrip = await loadTrip(tripId, user.id);
+    // Interest costs people money, so everyone in the group is told when it is switched on or off.
+    if (interestChanged && updatedTrip) for (const participant of updatedTrip.participants) {
+      if (!participant.userId || participant.userId === user.id) continue;
+      void sendPushToUser(participant.userId, {
+        title: body.interestEnabled ? "Ränta påslagen" : "Ränta avstängd",
+        body: body.interestEnabled ? `Skulder äldre än ${interestGraceDays} dagar i ${updatedTrip.name} växer nu med sparränta` : `Skulderna i ${updatedTrip.name} växer inte längre`,
+        url: `/#trip-${tripId}`,
+      }).catch(() => undefined);
+    }
+    return json(response, 200, { trip: updatedTrip });
+  }
   match = url.pathname.match(/^\/api\/trips\/(\d+)\/archive$/);
   if (request.method === "POST" && match) {
     const tripId = Number(match[1]); await requireAccess(tripId, user.id, ["owner", "admin"]);
@@ -1826,6 +1901,11 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       if (!parties.some((party) => Number(party.user_id) === Number(user.id))) throw new HttpError(403, "Bara den som betalar eller tar emot kan markera betalningen");
     }
     const amountCents = parseAmount(body.amount);
+    const currentTrip = await loadTrip(tripId, user.id);
+    const owed = currentTrip?.settlements.find((item) => item.fromId === fromId && item.toId === toId);
+    // Up to one krona short still counts as paid in full: interest can add a few öre between the
+    // Swish payment and the moment somebody marks it here.
+    if (owed && !currentTrip!.allowPartialPayments && amountCents < owed.amountCents - 100) throw new HttpError(409, `Gruppen tillåter inte delbetalningar. Hela beloppet är ${formatSek(owed.amountCents)}.`);
     const result = await db.prepare("INSERT INTO payments (trip_id, from_id, to_id, amount_cents, note, created_by) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")
       .run(tripId, fromId, toId, amountCents, body.note ? cleanText(body.note, "Anteckning", 120) : null, user.id);
     await audit(user.id, tripId, "payment.created", "payment", Number(result.lastInsertRowid), { amountCents });

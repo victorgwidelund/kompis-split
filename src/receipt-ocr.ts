@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import sharp from "sharp";
 import { createWorker, OEM, PSM, type Worker } from "tesseract.js";
+import { askReceiptAssist } from "./receipt-assist.js";
 
 const require = createRequire(import.meta.url);
 const swedishLanguage = require("@tesseract.js-data/swe") as { langPath: string; gzip: boolean };
@@ -27,6 +28,10 @@ const receiptInferenceUrl = (() => {
     .split(",").map((host) => host.trim().toLowerCase()).filter(Boolean));
   return internalHttpUrl(value, allowedHosts);
 })();
+// Optional second opinion for receipts that do not add up (see receipt-assist.ts). Unset means off.
+const receiptAssistUrl = internalHttpUrl(String(process.env.RECEIPT_ASSIST_URL || "").trim(), new Set(String(process.env.RECEIPT_ASSIST_ALLOWED_HOSTS || "ollama,localhost,127.0.0.1,::1")
+  .split(",").map((host) => host.trim().toLowerCase()).filter(Boolean)));
+const receiptAssistModel = String(process.env.RECEIPT_ASSIST_MODEL || "gemma4:12b").trim();
 const legacyLocalModelHosts = new Set(String(process.env.LEGACY_RECEIPT_MODEL_ALLOWED_HOSTS || "paddleocr,ollama,localhost,127.0.0.1,::1")
   .split(",").map((host) => host.trim().toLowerCase()).filter(Boolean));
 const ollamaModel = String(process.env.OLLAMA_MODEL || "qwen3-vl:4b-instruct-q4_K_M").trim();
@@ -50,13 +55,15 @@ export type ReceiptSuggestion = {
   items: Array<{ name: string; quantity: number; amount: string }>;
 };
 
-const ignoredMerchantWords = /^(kassa)?kvitto$|^g[äa]stnota$|^välkommen|^tack för|^org\.?\s*nr|^datum|^tid|^tel|^telefon|^www\.|^moms|^total|^summa|^att betala|^butik\s*nr|^[^\s]*örhandsvisning|tillbaka|^bord\b|^kassa\b|^kassör|^beställning|^order\b|^referens|^transaktions?[-\s]?id|^antal\s+g[äa]ster|^g[äa]ster\b|^swish\b/i;
+// "Köp"/"Godkänt" are card-terminal status lines; "Beskär" is the phone's own crop button in a screenshot.
+const ignoredMerchantWords = /^(kassa)?kvitto$|^köp$|^godkänt|^te?rmi?nal|^delnota|^beskär$|^plånbok$|^kortinnehavare|^g[äa]stnota$|^välkommen|^tack för|^org\.?\s*nr|^datum|^tid|^tel|^telefon|^www\.|^moms|^total|^summa|^att betala|^butik\s*(?:nr|\d)|^[^\s]*örhandsvisning|tillbaka|^bord\b|^kassa\b|^kassör|^beställning|^order\b|^referens|^transaktions?[-\s]?id|^antal\s+g[äa]ster|^g[äa]ster\b|^swish\b/i;
 // \p{L}/\p{N} rather than the narrower [A-Za-zÅÄÖåäö0-9]: a name can legitimately carry other Latin
 // diacritics Swedish text still borrows ("Frukostbuffé", "Crème brûlée", "Café"). The old ASCII+ÅÄÖ-only
 // class silently trimmed a trailing "é" off as if it were punctuation -- confirmed via the OCR benchmark
 // corpus ("Frukostbuffé" became "Frukostbuff" after an otherwise-correct quantity/price match).
 const leadingNonLetterJunk = /^[^\p{L}]+/u;
-const trailingNonNameJunk = /[^\p{L}\p{N})&'. -]+$/u;
+// A percent sign directly after a digit is part of the name ("Ost 28%", "Mjölk 1,5%"), not junk.
+const trailingNonNameJunk = /(?:(?!(?<=\d)%)[^\p{L}\p{N})&'. -])+$/u;
 // "Tot SEK 472.00" is a real abbreviated total (Brödernas); without it the receipt had no total line,
 // so the total fell back to the largest number anywhere (its receipt number) and "Tot" became an item.
 // The second alternative also catches the total word as PP-OCR misreads it on real photos: the leading
@@ -80,7 +87,10 @@ const excludedTotalWords = /\bmoms\b|\bvat\b|\bväxel\b|\bchange\b|\brabatt\b|\b
 // name, while "Notanr"/"Bordnr" cannot. A real restaurant receipt printed "Notanr: 69960E 17.34",
 // where 17.34 is the printed TIME -- the existing \bbord\b did not match the compound "Bordnr" either,
 // so the whole header block was one unmatched pattern away from becoming a purchased 17,34 kr row.
-const metadataLineWords = /\b(?:nota|bord|kvitto|bong)(?:nr|nummer)\b|\bbord\b|\bkassa\b|\bkassör(?:en|ska)?\b|\bbeställning\b|\börder\b|\breferens\b|\btransaktions?[-\s]?id\b|\bantal\s+g[äa]ster\b|\bg[äa]ster\b|\bswish\b|\btip\b|\bdricks\b|\bnetto(?:belopp)?\b|\bnet\s+amount\b|\bserveringsavgift\b|\bservice\b|\btelefon(?:nummer)?\b|\btel\b|\btelephone\b|\bphone\b/i;
+const metadataLineWords = /\b(?:nota|bord|kvitto|bong)(?:nr|nummer)\b|\bbord\b|\bkassa\b|\bkassör(?:en|ska)?\b|\bbeställning\b|\border\b|\breferens\b|\btransaktions?[-\s]?id\b|\bantal\s+g[äa]ster\b|\bg[äa]ster\b|\bswish\b|\btip\b|\bdricks\b|\bnetto(?:belopp)?\b|\bnet\s+amount\b|\bserveringsavgift\b|\bservice\b|\btelefon(?:nummer)?\b|\btel\b|\btelephone\b|\bphone\b/i;
+// Card-terminal, register and tax rows. "Belopp" is the card-payment amount line; TSI/CVM/ATC/ARQC join
+// AID/TVR as EMV fields, which some printers put above the items where the section bound can't help.
+const neverItemWords = /moms|org\.?\s*nr|\bkort(?:et|köp|betalning|nr|nummer)?\b|(?:konto|bank|betal|kredit)kort|visa\b|mastercard|datum|kvitto|summa|subtotal|delsumma|betalt|godkänt|\bbelopp\b|\bköp\b|terminal|kontroll(enhet)?|ctuid|\baid\b|\btvr\b|\btsi\b|\bcvm\b|\batc\b|\barqc\b|\bref(?:erens)?\b|\bpsn\b|#\s*\d+|\bstkk\b|\b(?:mån|tis|ons|tor|fre|lör|sön)\b/i;
 // Discounts/coupons reduce the total rather than describing something purchased; letting them
 // become an "item" both mislabels them and throws off the exact-total reconciliation.
 const nonItemAdjustmentWords = /rabatt|kupong|coupon|kampanjpris|medlemspris/i;
@@ -117,9 +127,14 @@ type ReceiptInferenceResponse = {
   lines: ReceiptOcrEvidenceLine[];
 };
 
+// Digits that identify something ("Taxi nr 1423", "Order 341") are not a price that lost its decimals.
+const identifierTail = /(?:nr|nummer|\b(?:no|id|order|bord|table|kassa|rum|room|pump|butik))\b\.?\s*[:#]?\s*\d+$/i;
+
+const streetNumberLine = /\p{L}(?:gatan?|vägen|väg|torg(?:et)?|plan|platsen|gränd(?:en)?|allén?|backen|stigen|kajen|leden)\s+\d{1,4}$/iu;
+
 function normalizeNumericGlyphs(line: string, previousLine?: string) {
   let result = line
-    .replace(/^\s*[Il|]\s+[xX]{1,2}\s+/, "1 x ")
+    .replace(/^\s*[Il|]\s*[xX]{1,2}\s+/, "1 x ")
     .replace(/^\s*[oO]{0,2}[1Il|]\s+[oO]?[xX][oO]?\s*/, "1 x ")
     .replace(/^\s*[oO]{1,2}(\d{1,2})\s+[oO]?[xX][oO]?\s*/, "$1 x ")
     .replace(/(\d)\s+([.,])\s*(\d{2})(?!\d)/g, "$1$2$3")
@@ -138,7 +153,7 @@ function normalizeNumericGlyphs(line: string, previousLine?: string) {
   // complete date's trailing year satisfies the exact same bare-digit-run shape as a lost-decimal price
   // ("Heineken 13000" -> "Heineken 130.00", which this same regex must still keep repairing).
   const trailingCompleteDate = /\b\d{1,2}[-/.]\d{1,2}[-/.]20\d{2}\b|\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b|\b\d{1,2}\s+(?:jan|feb|mar|apr|maj|jun|jul|aug|sep|okt|nov|dec)[a-zåäö]*\s+(?:\d{2}|20\d{2})\b/i;
-  if (!(previousLine !== undefined && looksLikeSystemCode(previousLine)) && !trailingCompleteDate.test(line)) {
+  if (!(previousLine !== undefined && looksLikeSystemCode(previousLine)) && !trailingCompleteDate.test(line) && !identifierTail.test(line) && !streetNumberLine.test(line)) {
     result = result.replace(/(?<!\d)(\d{3,5})(?=\s*(?:kr|sek)?$)/i, (value) => `${value.slice(0, -2)}.${value.slice(-2)}`);
   }
   return result.replace(/(?<![A-Za-zÅÄÖåäö])[\dOo]{1,8}[.,][\dOo]{2}(?![A-Za-zÅÄÖåäö])/g, (value) => value.replace(/[Oo]/g, "0"));
@@ -169,15 +184,149 @@ function reuniteWrappedWords(lines: string[]) {
   return result;
 }
 
+// --- Layouts ---------------------------------------------------------------------------------------
+// Swedish receipts print the same purchase in many shapes: count and unit price on the row below the
+// name (Coop, Systembolaget), in columns after it (ICA, bars), or as a bare leading count
+// (restaurants). Instead of teaching the item parser every shape, rows are rewritten here to the one
+// shape it already reads well ("2 x Namn à 22.90 45.80") -- and only when the receipt's own arithmetic
+// proves the reading, i.e. count x unit price equals the printed row total.
+const moneyToken = "(\\d{1,3}(?: \\d{3})+[,.]\\d{2}|\\d{1,6}[,.]\\d{2})";
+const plainMoneyToken = "(\\d{1,6}[,.]\\d{2})";
+const currencyTail = "\\s*(?:kr|sek)?";
+const detailRow = new RegExp(`^(\\d{1,3}(?:[,.]\\d{1,3})?)\\s*(st|kg|hg|g|l|m|fp|frp)?\\.?\\s*(?:[x*à@]\\s*)?${plainMoneyToken}${currencyTail}\\s*(?:/\\s*\\p{L}{1,3})?\\s+${moneyToken}${currencyTail}$`, "iu");
+const countOnlyDetailRow = new RegExp(`^(\\d{1,2})\\s*(?:st)?\\.?\\s*[x*à@]\\s*${plainMoneyToken}${currencyTail}\\s*(?:/\\s*st)?$`, "iu");
+const unitThenCountColumns = new RegExp(`^(.*\\p{L}.*?)\\s+${plainMoneyToken}\\s+(\\d{1,3}(?:[,.]\\d{1,3})?)\\s*(st|kg|hg|fp|frp)?\\s+${moneyToken}${currencyTail}$`, "iu");
+const countThenUnitColumns = new RegExp(`^(\\p{L}.*?)\\s+(\\d{1,3}(?:[,.]\\d{1,3})?)\\s*(st|kg|hg|fp|frp)?\\s*(?:[x*à@]\\s*)?${plainMoneyToken}${currencyTail}\\s+${moneyToken}${currencyTail}$`, "iu");
+const countColumnRow = new RegExp(`^(\\p{L}.*?)\\s+(\\d{1,2})\\s+${plainMoneyToken}${currencyTail}$`, "iu");
+const negativeAmount = /(?:^|\s)[-−–]\s?(?:\d{1,3}(?: \d{3})+|\d+)[,.]\d{2}\s*(?:kr|sek)?\s*$|\d[,.]\d{2}\s?[-−–]\s*$/i;
+const roundingLine = /avrundning|öresutj/i;
+
+// "2 st * (4 cl * 34,00 kr/cl)": count x measure x price per measure.
+const nestedDetailRow = new RegExp(`^(\\d{1,2})\\s*(?:st)?\\.?\\s*[x*]\\s*\\(\\s*(\\d{1,3}(?:[,.]\\d{1,3})?)\\s*\\p{L}{0,3}\\s*[x*]\\s*${plainMoneyToken}[^()]*\\)?$`, "iu");
+
+function isColumnHeader(line: string) {
+  if (/\d/.test(line) || /^\s*(?:total|summa)/i.test(line)) return false;
+  const words = new Set((line.toLowerCase().match(/beskrivning|artikel|art\.?\s*nr|antal|mängd|pris|belopp|summa|vara\b/g) || []));
+  return words.size >= 2 && /beskrivning|artikel|antal|mängd|pris/i.test(line);
+}
+
+function isTotalLine(line: string) {
+  return totalWords.test(line) && !isColumnHeader(line);
+}
+
+function canonicalRow(rawName: string, count: number, unit: string | undefined, unitPrice: number, rowTotal: number) {
+  // Article numbers and barcodes sit before or after the name in several chains' layouts.
+  const name = rawName.replace(/^\d{4,14}\s+(?=\p{L})/u, "").replace(/\s+\d{4,14}$/, "").trim();
+  if ((name.match(/\p{L}/gu) || []).length < 2) return null;
+  const weighed = /^(?:kg|hg|g|l|m)$/i.test(unit || "") || !Number.isInteger(count);
+  if (weighed) return `${name} ${count.toString()} ${unit || "kg"} x ${unitPrice.toFixed(2)} ${rowTotal.toFixed(2)}`;
+  return count === 1 ? `${name} ${rowTotal.toFixed(2)}` : `${count} x ${name} à ${unitPrice.toFixed(2)} ${rowTotal.toFixed(2)}`;
+}
+
+function provenRow(name: string, countText: string, unit: string | undefined, unitText: string, totalText: string) {
+  const count = Number(countText.replace(",", "."));
+  const unitPrice = parseMoney(unitText); const rowTotal = parseMoney(totalText);
+  if (!count || !unitPrice || !rowTotal || Math.abs(count * unitPrice - rowTotal) > (Number.isInteger(count) ? 0.005 : 0.0151)) return null;
+  return canonicalRow(name, count, unit, unitPrice, rowTotal);
+}
+
+function provenLayoutRows(lines: string[]) {
+  const result: string[] = [];
+  const canBeName = (line: string | undefined): line is string => Boolean(line) && (line!.match(/\p{L}/gu) || []).length >= 2
+    && !isTotalLine(line!) && !excludedTotalWords.test(line!) && !metadataLineWords.test(line!) && !isColumnHeader(line!) && !negativeAmount.test(line!);
+  // Under a printed "Antal" column a bare number between name and price is the count, not part of the name.
+  let countColumn = false;
+  const consumed = new Set<number>();
+  for (const [lineIndex, line] of lines.entries()) {
+    if (consumed.has(lineIndex)) continue;
+    if (isColumnHeader(line)) countColumn = /antal.*(?:pris|belopp|summa)/i.test(line);
+    else if (isTotalLine(line)) countColumn = false;
+    const previous = result.at(-1);
+    const detail = detailRow.exec(line);
+    if (detail && canBeName(previous)) {
+      const printed = trailingPricePattern.exec(previous);
+      // The name row may repeat the row total; if it carries any other price it is its own item.
+      if (!amountCandidates(previous).length || (printed && parseMoney(printed[3]!.replace(/\s*(?:kr|sek)$/i, "")) === parseMoney(detail[4]!))) {
+        const row = provenRow(printed ? printed[1]! : previous, detail[1]!, detail[2], detail[3]!, detail[4]!);
+        if (row) { result[result.length - 1] = row; continue; }
+      }
+    }
+    const countOnly = countOnlyDetailRow.exec(line);
+    const printed = countOnly && canBeName(previous) ? trailingPricePattern.exec(previous) : null;
+    if (countOnly && printed && !/^\s*\d{1,2}\s*[x*]/i.test(printed[1]!)) {
+      const row = provenRow(printed[1]!, countOnly[1]!, undefined, countOnly[2]!, printed[3]!.replace(/\s*(?:kr|sek)$/i, ""));
+      if (row) { result[result.length - 1] = row; continue; }
+    }
+    const nested = nestedDetailRow.exec(line);
+    const nestedPrinted = nested && canBeName(previous) ? trailingPricePattern.exec(previous) : null;
+    if (nested && nestedPrinted) {
+      const unitPrice = Math.round(Number(nested[2]!.replace(",", ".")) * (parseMoney(nested[3]!) ?? 0) * 100) / 100;
+      const row = provenRow(nestedPrinted[1]!, nested[1]!, undefined, unitPrice.toFixed(2), nestedPrinted[3]!.replace(/\s*(?:kr|sek)$/i, ""));
+      if (row) { result[result.length - 1] = row; continue; }
+    }
+    // Name, "2 st à 49,50" and the row total on three separate rows.
+    const totalBelow = countOnly && canBeName(previous) && !amountCandidates(previous).length ? new RegExp(`^${moneyToken}${currencyTail}$`, "i").exec(lines[lineIndex + 1] ?? "") : null;
+    if (countOnly && totalBelow) {
+      const row = provenRow(previous!, countOnly[1]!, undefined, countOnly[2]!, totalBelow[1]!);
+      if (row) { result[result.length - 1] = row; consumed.add(lineIndex + 1); continue; }
+    }
+    if (canBeName(line)) {
+      const unitFirst = unitThenCountColumns.exec(line);
+      const countFirst = countThenUnitColumns.exec(line);
+      const row = (unitFirst && provenRow(unitFirst[1]!, unitFirst[3]!, unitFirst[4], unitFirst[2]!, unitFirst[5]!))
+        || (countFirst && provenRow(countFirst[1]!, countFirst[2]!, countFirst[3], countFirst[4]!, countFirst[5]!));
+      if (row) { result.push(row); continue; }
+      const counted = countColumn ? countColumnRow.exec(line) : null;
+      if (counted && Number(counted[2]) >= 1 && Number(counted[2]) <= 20) { result.push(`${counted[2]} x ${counted[1]} ${counted[3]}`); continue; }
+    }
+    result.push(line);
+  }
+  return result;
+}
+
+// Some restaurants print whole kronor without decimals or "kr" ("Plankstek 245", "TOTAL 748"). That is
+// the same shape as a price whose decimal mark the OCR lost ("Heineken 13000"), so whole kronor are only
+// assumed when the total is printed that way too and nearly all rows are short bare numbers.
+function printsWholeKronor(lines: string[]) {
+  const bare = /(?:^|\s)(\d{1,5})$/;
+  const totalIndex = lines.findIndex((line) => isTotalLine(line) && !excludedTotalWords.test(line) && bare.test(line));
+  if (totalIndex < 1 || Number(bare.exec(lines[totalIndex]!)![1]) >= 10_000) return false;
+  const rows = lines.slice(0, totalIndex).filter((line) => /\p{L}{2}/u.test(line) && !metadataLineWords.test(line) && !identifierTail.test(line) && !streetNumberLine.test(line));
+  const whole = rows.filter((line) => /\p{L}.*\s\d{2,3}$/u.test(line)).length;
+  const other = rows.filter((line) => /\d[,.]\d{2}$/.test(line) || /\s\d{4,5}$/.test(line)).length;
+  return whole >= 2 && other * 4 <= whole;
+}
+
 function normalizedLines(text: string) {
-  const cleaned = text.split(/\r?\n/).map((line) => line
+  let cleaned = text.split(/\r?\n/).map((line) => line
     .replace(/[×✕]/g, "x")
+    // The space between date and time is easily lost ("2026-12-0816:02"), which hid the date entirely.
+    .replace(/((?:20\d{2}[-/.]\d{2}[-/.]\d{2})|(?:\d{2}[-/.]\d{2}[-/.]20\d{2}))(?=\d{2}[:.]\d{2})/g, "$1 ")
+    .replace(/(\p{L})(?=20\d{2}[-/.]\d{2}[-/.]\d{2})/gu, "$1 ")
+    // "3 st Pilsner 237 kr": the count leads the row.
+    .replace(/^\s*(\d{1,2})\s*st\.?\s+(?=\p{L}{2})/iu, "$1 x ")
+    // A price made only of digits that survive a half turn can be read upside down: 990,00 -> 00'066.
+    .replace(/(?<!\d)00'([01689]{2,4})(?!\d)/g, (_match, turned: string) => `${[...turned].reverse().map((digit) => digit === "6" ? "9" : digit === "9" ? "6" : digit).join("")},00`)
+    // PP-OCR reads a capital O at the start of a word as a zero ("0rder", "0makase").
+    .replace(/(^|\s)0(?=\p{L}{2})(?!(?:kr|st|kg|cl|ml)(?!\p{L}))/giu, "$1O")
+    // Lidl and others print the VAT group as a letter after the price ("19,90 B").
+    .replace(/(\d[,.]\d{2})\s+[A-F]\s*$/, "$1")
+    // "490:-" is the Swedish way of writing 490,00.
+    .replace(/(\d)([,.]\d{2})?\s*[:;]\s*[-–—]+(?=\s|$)/g, (_match, digit: string, decimals?: string) => `${digit}${decimals || ".00"}`)
+    // "Margherita x2 230 kr" / "Margherita 2x 230,00": the count follows the name.
+    .replace(/^\s*(\p{L}.*?)\s+(?:x\s?(\d{1,2})|(\d{1,2})\s?x)\s+((?:\d{1,3} )?\d{1,6}(?:[,.]\d{2})?\s*(?:kr|sek)?)\s*$/iu, (_match, name: string, after?: string, before?: string, price?: string) => `${after || before} x ${name} ${price}`)
     .replace(/(\p{L})(\d{1,2})\s*st\b/giu, "$1 $2 st")
     .replace(/\s*[|¦]\s*/g, " ")
     .replace(/\s+/g, " ")
     .trim()).filter(Boolean);
+  if (printsWholeKronor(cleaned)) cleaned = cleaned.map((line) => metadataLineWords.test(line) || identifierTail.test(line) || streetNumberLine.test(line) ? line : line.replace(/(\p{L}.*\s)(\d{1,4})$/u, "$1$2.00"));
+  // "111 36" under a street is a postcode, and a lone "4931" that the receipt also prints as its
+  // "Notanummer 4931" is that number again in large type. Both look like prices that lost their decimals.
+  const identifiers = new Set(cleaned.flatMap((line) => /(?:nr|nummer|order|nota)\b\.?\s*[:#]?\s*(\d{3,6})(?!\d)/i.exec(line)?.[1] ?? []));
+  cleaned = cleaned.filter((line, index) => !(/^\d{3} ?\d{2}$/.test(line) && index > 0 && /\p{L}.*\s\d{1,3}\s?[a-z]?$/iu.test(cleaned[index - 1]!) && !/[,.]\d{2}$/.test(cleaned[index - 1]!) && streetSuffixWord.test(cleaned[index - 1]!))
+    && !(/^#?\s*\d{3,6}$/.test(line) && identifiers.has(line.replace(/\D/g, ""))));
   const lines = cleaned.map((line, index) => normalizeNumericGlyphs(line, index > 0 ? cleaned[index - 1] : undefined));
-  return reuniteWrappedWords(lines);
+  return provenLayoutRows(reuniteWrappedWords(lines));
 }
 
 function parseMoney(value: string) {
@@ -248,7 +397,7 @@ function merchantName(lines: string[]) {
   const candidates: Array<{ text: string; index: number }> = [];
   lines.slice(0, 14).forEach((line, index) => {
     if (line.length < 2 || line.length > 60 || ignoredMerchantWords.test(line)) return;
-    if (amountCandidates(line).length) return;
+    if (amountCandidates(line).length || isColumnHeader(line)) return;
     // "116 40 Stockholm" is the postal address. Its digits used to be trimmed as leading junk before
     // scoring, leaving a clean-looking city that beat the real name ("Nota på Stockholm/Göteborg").
     if (/^\s*(?:SE-?)?\d{3}\s?\d{2}\s+\p{L}/iu.test(line)) return;
@@ -265,6 +414,11 @@ function merchantName(lines: string[]) {
     const text = (keepsLeadingDigits ? repaired : repaired.replace(leadingNonLetterJunk, "")).replace(trailingNonNameJunk, "").slice(0, 60);
     if (text) candidates.push({ text, index });
   });
+  // Once the priced rows begin, what follows is products. No name is better than a dish as the name.
+  // Only trusted when at least two header lines came before them, so a stray number at the very top
+  // cannot hide the real name.
+  const firstRow = itemsStart(lines);
+  if (firstRow >= 2) for (let index = candidates.length - 1; index >= 0; index -= 1) if (candidates[index]!.index >= firstRow) candidates.splice(index, 1);
   // A merchant's name is often printed twice near the top of a Swedish receipt (once in the header,
   // again just above the order/table details), while a street address only appears once — a candidate
   // repeated verbatim is a much stronger signal of being the actual business name than whichever line
@@ -275,10 +429,21 @@ function merchantName(lines: string[]) {
     const key = candidate.text.toLocaleLowerCase("sv-SE");
     repeatCounts.set(key, (repeatCounts.get(key) || 0) + 1);
   }
-  return candidates.sort((first, second) => {
+  const best = candidates.sort((first, second) => {
     const repeats = (repeatCounts.get(second.text.toLocaleLowerCase("sv-SE")) || 1) - (repeatCounts.get(first.text.toLocaleLowerCase("sv-SE")) || 1);
     return repeats || merchantNameScore(second.text, second.index) - merchantNameScore(first.text, first.index);
   })[0]?.text || null;
+  // "Matsal" is a section of the restaurant; the company next to the org number is the actual name.
+  if (best && /^(?:matsal(?:en)?|restaurang(?:en)?|bar(?:en)?|servering(?:en)?|uteservering(?:en)?|kök(?:et)?)$/i.test(best)) {
+    const organisation = lines.findIndex((line) => /\borg\.?\s*nr/i.test(line));
+    const company = organisation < 0 ? undefined : [lines[organisation - 1], lines[organisation - 2], lines[organisation + 1]].map((line) => /^(\p{L}.{1,50}?)\s+(?:AB|HB|KB)$/u.exec(line ?? "")?.[1]).find(Boolean);
+    if (company) return company;
+  }
+  return best;
+}
+
+function itemsStart(lines: string[]) {
+  return lines.findIndex((line) => /\p{L}{2}/u.test(line) && /\d[,.]\d{2}\s*(?:kr|sek)?\s*$/i.test(line) && !metadataLineWords.test(line) && !neverItemWords.test(line) && !looksLikeSystemCode(line) && !isDateTimeLine(line) && !/\b(?:kl|tid)\b/i.test(line));
 }
 
 // Swedish street/thoroughfare suffixes ("Vasagatan", "Kungsvägen", "Sergels Torg") -- a strong,
@@ -292,6 +457,9 @@ function merchantName(lines: string[]) {
 // -- trading a rare OCR miss for a much more common false positive (confirmed via the benchmark corpus:
 // "Grand Hotellets Matsal" lost to "Terminal 01" once "Grand" itself started scoring as a street name).
 const streetSuffixWord = /\b\w*(?:gatan|vägen|v[äa]gen|torget|platsen|gränd(?:en)?|all[ée]n?|planen|backen|stigen|esplanaden)\b/i;
+// Chains whose printed name is short or ends like an address ("Coop Konsum Medborgarplatsen", "ICA"),
+// and therefore loses to a longer line on letter count alone.
+const knownChain = /^(?:ica|coop|stora coop|willys|hemköp|lidl|city gross|netto|tempo|matdax|systembolaget|pressbyrån|7-eleven|max|mcdonald'?s|burger king|espresso house|wayne'?s coffee|joe & the juice|o'?learys|sibylla|bastard burgers|circle k|okq8|preem|st1|ingo|apotek\w*|apoteket|kronans apotek|elgiganten|media ?markt|netonnet|clas ohlson|kjell|jula|biltema|bauhaus|hornbach|byggmax|ikea|rusta|öob|dollarstore|normal|stadium|intersport|xxl|h&m|åhléns|taxi stockholm|sj)(?![\p{L}\p{N}])/iu;
 function merchantNameScore(value: string, lineIndex = 0) {
   const letters = (value.match(/[A-Za-zÅÄÖåäö]/g) || []).length;
   const digits = (value.match(/\d/g) || []).length;
@@ -312,7 +480,7 @@ function merchantNameScore(value: string, lineIndex = 0) {
   // any real business name ever does, and would otherwise silently outscore a short but correct name
   // several lines above it (confirmed via the OCR benchmark's real Tesseract pass: a nonsense 40+
   // letter line beat the correct 14-letter "Pizzeria Napoli" on letter count alone).
-  return Math.min(letters, 28) + (businessWord ? 100 : 0) - isolatedLetters * 4 - digits * 3
+  return Math.min(letters, 28) + (businessWord ? 100 : 0) + (knownChain.test(value) && lineIndex < 8 ? 120 : 0) - isolatedLetters * 4 - digits * 3
     - (looksLikeStreet ? 40 : 0) - (hasComma ? 20 : 0) + Math.max(0, 6 - lineIndex) * 3;
 }
 
@@ -324,18 +492,20 @@ function receiptTotal(lines: string[]) {
     const amounts = amountCandidates(line);
     if (!amounts.length) continue;
     fallback.push(...amounts);
+    // Cash handed over is more than the total whenever there is change.
+    if (/\bkontant|\bcash\b|\bmottaget\b|\berhållet\b/i.test(line) && !/total|summa|att\s+betala/i.test(line)) continue;
     if (totalWords.test(line) && !excludedTotalWords.test(line)) prioritized.push(...amounts);
   }
   if (!prioritized.length) {
     for (let index = 0; index < lines.length - 1; index += 1) {
       const line = lines[index]!;
       const next = lines[index + 1]!;
-      if (!totalWords.test(line) || excludedTotalWords.test(line)) continue;
+      if (!isTotalLine(line) || excludedTotalWords.test(line)) continue;
       if (!/^\s*\d{1,6}[,.]\d{2}\s*(?:kr|sek)?\s*$/i.test(next)) continue;
       prioritized.push(...amountCandidates(next));
     }
   }
-  if (!prioritized.length && lines.some((line) => totalWords.test(line) && !excludedTotalWords.test(line))) return null;
+  if (!prioritized.length && lines.some((line) => isTotalLine(line) && !excludedTotalWords.test(line))) return null;
   const candidates = prioritized.length ? prioritized : fallback;
   return candidates.length ? Math.max(...candidates) : null;
 }
@@ -352,7 +522,7 @@ const quantityNamePattern = /^\s*\d{1,2}\s*[xX]\s*\S.*[A-Za-zÅÄÖåäö]/;
 // Requiring whitespace after x/* silently turned those into a quantity-one item and lost the
 // printed unit price. Hoisted out of receiptItems() so the leading-count rescue below can ask
 // whether this pattern already handles a line before trying anything looser on it.
-const quantityPattern = /^\s*(?:[A-Za-z]{1,3}\s+)?(\d{1,2})(?:(?:[,.]0{1,2})\s+|\s*[A-Za-z]?[xX]{1,2}[oO]?\s*|\s*\*\s*)/;
+const quantityPattern = /^\s*(?:[A-Za-z]{1,3}\s+)?(\d{1,2})(?:(?:[,.]0{1,2})\s+|\s*[A-Za-z]?[xX]{1,2}(?:[oO](?![A-Za-zÅÄÖåäö]))?\s*|\s*\*\s*)/;
 
 function itemsSectionBounds(lines: string[]): { start: number; end: number } {
   // PaddleOCR sometimes emits every item name first, then a separate block of prices further down
@@ -363,12 +533,19 @@ function itemsSectionBounds(lines: string[]): { start: number; end: number } {
   const start = Math.max(0, firstCandidateIndex - 2);
   let end = lines.length;
   for (let index = start; index < lines.length; index += 1) {
-    if (totalWords.test(lines[index]!)) { end = index; break; }
+    if (isTotalLine(lines[index]!)) { end = index; break; }
   }
   return { start, end };
 }
 
-function receiptItems(lines: string[]) {
+// "09 dec 2026 kl 12.31" ends in something shaped like a price, but is only a date and a time.
+function isDateTimeLine(line: string) {
+  const rest = line.replace(/\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b|\b\d{1,2}[-/.]\d{1,2}[-/.](?:20)?\d{2}\b|\b\d{1,2}\s+(?:jan|feb|mar|apr|maj|jun|jul|aug|sep|okt|nov|dec)[a-z]*\.?\s+(?:20)?\d{2}\b/i, "");
+  if (rest === line) return false;
+  return !/\p{L}{2}/u.test(rest.replace(/\b(?:kl|tid|time|datum|date|den)\b\.?:?/gi, ""));
+}
+
+function receiptItems(lines: string[], keepDuplicates = false, thousandsInRows = false, tipIsItem = false) {
   const { start: sectionStart, end: sectionEnd } = itemsSectionBounds(lines);
   const items: Array<{ name: string; quantity: number; amount: string }> = [];
   const itemLines: string[] = [];
@@ -417,7 +594,7 @@ function receiptItems(lines: string[]) {
   };
   const countOnlyLine = /^\s*\d{1,2}\s*st\.?\s*(?:[àa@x×*]\s*)?(?:\d{1,3}(?:[ .]\d{3})*|\d+)(?:[,.]\d{2})?\s*(?:k[rli]|sek|:-)?\s*$/iu;
   for (const [lineIndex, line] of itemLines.entries()) {
-    if (countOnlyLine.test(line)) continue;
+    if (countOnlyLine.test(line) || negativeAmount.test(line) || roundingLine.test(line) || isColumnHeader(line) || isDateTimeLine(line)) continue;
     // "Ostron Flambadou 2st 55 kr 110.00": the count/unit sits between name and row total.
     const inlineCount = /^(.*\p{L})\s+\d{1,2}\s*st\.?\s*(?:[àa@x×*]\s*)?(?:\d{1,3}(?:[ .]\d{3})*|\d+)(?:[,.]\d{2})?\s*(?:k[rli]|sek|:-)?\s+((?:\d{1,3}(?:[ ,.]\d{3})*|\d+)[,.]\d{2})\s*(?:kr|sek)?\s*$/iu.exec(line);
     if (inlineCount) {
@@ -426,14 +603,12 @@ function receiptItems(lines: string[]) {
       const name = inlineCount[1]!.replace(leadingNonLetterJunk, "").replace(trailingNonNameJunk, "").slice(0, 100);
       if (amount && quantity && (name.match(/\p{L}/gu) || []).length >= 2) {
         const key = `${name.toLocaleLowerCase("sv-SE").replace(/[^a-z0-9åäö]/g, "")}|${quantity}|${amount.toFixed(2)}`;
-        if (!seen.has(key)) { seen.add(key); items.push({ name, quantity, amount: amount.toFixed(2) }); if (items.length >= 60) break; }
+        if (keepDuplicates || !seen.has(key)) { seen.add(key); items.push({ name, quantity, amount: amount.toFixed(2) }); if (items.length >= 60) break; }
         continue;
       }
     }
     const nextLine = itemLines[lineIndex + 1] ?? "";
-    // "Belopp" is the card-payment amount line; TSI/CVM/ATC/ARQC join AID/TVR as card-terminal (EMV)
-    // fields, which some printers put above the items where the section bound can't exclude them.
-    if (totalWords.test(line) || excludedTotalWords.test(line) || metadataLineWords.test(line) || nonItemAdjustmentWords.test(line) || looksLikeSystemCode(line) || /moms|org\.?\s*nr|kort|visa|mastercard|datum|kvitto|summa|subtotal|delsumma|betalt|godkänt|\bbelopp\b|\bköp\b|terminal|kontroll(enhet)?|ctuid|\baid\b|\btvr\b|\btsi\b|\bcvm\b|\batc\b|\barqc\b|\bref\.?|\bpsn\b|#\s*\d+|\bstkk\b|\b(?:mån|tis|ons|tor|fre|lör|sön)\b/i.test(line)) continue;
+    if (totalWords.test(line) || excludedTotalWords.test(line) || (metadataLineWords.test(line) && !(tipIsItem && /\b(?:tip|dricks)\b/i.test(line))) || nonItemAdjustmentWords.test(line) || looksLikeSystemCode(line) || neverItemWords.test(line)) continue;
     // "Öl 2 st 158,00" -- quantity written AFTER the name ("name N st price") instead of before it. The
     // shared quantityPattern below only ever looks at the START of a line, so this row-total format
     // (confirmed missed entirely on every corpus fixture using it: quantity silently fell back to 1 and
@@ -442,13 +617,13 @@ function receiptItems(lines: string[]) {
     // Swedish text still borrows ("Frukostbuffé", "Crème brûlée"), and requiring the name to end in
     // exactly Å/Ä/Ö silently fell through to the generic path (wrong quantity) for those.
     const trailingCountMatch = /^(.+\p{L})\s+(\d{1,2})\s*st\.?\s+((?:\d{1,3}(?:[ ,.]\d{3})*|\d+)[,.]\d{2})\s*(?:kr|sek)?\s*$/iu.exec(line);
-    if (trailingCountMatch) {
+    if (trailingCountMatch && !quantityPattern.test(line)) {
       const amount = parseMoney(trailingCountMatch[3]!);
       const name = trailingCountMatch[1]!.replace(leadingNonLetterJunk, "").replace(trailingNonNameJunk, "").slice(0, 100);
       const quantity = Math.min(20, Math.max(1, Number(trailingCountMatch[2])));
       if (amount && (name.match(/[A-Za-zÅÄÖåäö]/g) || []).length >= 2) {
         const key = `${name.toLocaleLowerCase("sv-SE").replace(/[^a-z0-9åäö]/g, "")}|${quantity}|${amount.toFixed(2)}`;
-        if (!seen.has(key)) { seen.add(key); items.push({ name, quantity, amount: amount.toFixed(2) }); if (items.length >= 60) break; }
+        if (keepDuplicates || !seen.has(key)) { seen.add(key); items.push({ name, quantity, amount: amount.toFixed(2) }); if (items.length >= 60) break; }
         continue;
       }
     }
@@ -461,12 +636,12 @@ function receiptItems(lines: string[]) {
     // more likely to be part of the item's own printed name than an unmarked quantity, so treat it that
     // way rather than letting the shared thousands-separator parsing eat it.
     const menuIndexAmbiguity = /^(.*\p{L})\s+(\d{1,2})\s+(\d{3}[,.]\d{2})\s*(?:kr|sek)?\s*$/iu.exec(line);
-    if (menuIndexAmbiguity) {
+    if (menuIndexAmbiguity && !thousandsInRows) {
       const amount = parseMoney(menuIndexAmbiguity[3]!);
       const name = `${menuIndexAmbiguity[1]} ${menuIndexAmbiguity[2]}`.replace(leadingNonLetterJunk, "").replace(trailingNonNameJunk, "").slice(0, 100);
       if (amount && (name.match(/[A-Za-zÅÄÖåäö]/g) || []).length >= 2) {
         const key = `${name.toLocaleLowerCase("sv-SE").replace(/[^a-z0-9åäö]/g, "")}|1|${amount.toFixed(2)}`;
-        if (!seen.has(key)) { seen.add(key); items.push({ name, quantity: 1, amount: amount.toFixed(2) }); if (items.length >= 60) break; }
+        if (keepDuplicates || !seen.has(key)) { seen.add(key); items.push({ name, quantity: 1, amount: amount.toFixed(2) }); if (items.length >= 60) break; }
         continue;
       }
     }
@@ -503,7 +678,7 @@ function receiptItems(lines: string[]) {
       const reconciles = unitAmount !== null && rowAmount !== null && Math.abs(unitAmount * quantity - rowAmount) < 0.005;
       if (reconciles && rowAmount! > 0 && (name.match(/[A-Za-zÅÄÖåäö]/g) || []).length >= 2) {
         const key = `${name.toLocaleLowerCase("sv-SE").replace(/[^a-z0-9åäö]/g, "")}|${quantity}|${rowAmount!.toFixed(2)}`;
-        if (!seen.has(key)) { seen.add(key); items.push({ name, quantity, amount: rowAmount!.toFixed(2) }); if (items.length >= 60) break; }
+        if (keepDuplicates || !seen.has(key)) { seen.add(key); items.push({ name, quantity, amount: rowAmount!.toFixed(2) }); if (items.length >= 60) break; }
         continue;
       }
     }
@@ -531,9 +706,13 @@ function receiptItems(lines: string[]) {
     const name = line
       .replace(quantityPattern, "")
       .replace(/\([^()]*\d[,.]\d{2}[^()]*\)/g, " ")
+      // Weight details ("0,501 kg x 39,90 /kg") describe the purchase, not the product. The unit words need
+      // letter lookarounds: \b sees a boundary inside "Präst", which used to become "Prä".
+      .replace(/(?<![\p{L}\d])\d+(?:[,.]\d+)?\s*(?:(?:kg|hg)\s*[x*]?|[lgm]\s*[x*])\s*(?=$|\s|\/)/giu, " ")
       .replace(/(?<!\d)(\d{1,3}(?:[ ,.]\d{3})*|\d+)[,.]\d{2}(?!\d)/g, " ")
       .replace(/\(\s*\)/g, " ")
-      .replace(/\b(?:kr|sek|st)\b/gi, " ")
+      .replace(/(?:kr|sek)?\s*\/\s*(?:kg|hg|st|l)(?!\p{L})/giu, " ")
+      .replace(/(?<!\p{L})(?:kr|sek|(?<!\d)st)(?!\p{L})/giu, " ")
       // A standalone "à" is the "at [unit price] each" marker ("2 x Wine à 131,00 262,00"), not part of
       // the name -- \b doesn't reliably bound a non-ASCII letter like à, so it's matched by surrounding
       // whitespace/string-edges instead of a word-boundary here.
@@ -546,7 +725,7 @@ function receiptItems(lines: string[]) {
       .slice(0, 100);
     if ((name.match(/[A-Za-zÅÄÖåäö]/g) || []).length < 2 || amount <= 0) continue;
     const key = `${name.toLocaleLowerCase("sv-SE").replace(/[^a-z0-9åäö]/g, "")}|${quantity}|${amount.toFixed(2)}`;
-    if (seen.has(key)) continue;
+    if (!keepDuplicates && seen.has(key)) continue;
     seen.add(key);
     items.push({ name, quantity, amount: amount.toFixed(2) });
     if (items.length >= 60) break;
@@ -577,22 +756,63 @@ function repairedAmbiguousItemLines(lines: string[]) {
   });
 }
 
+// "2 Plankstek 490,00 / 1 Kaffe 25,00": a bare leading number is ambiguous on one row (a menu number, a
+// brand like "7 Up"), but not when practically every priced row starts with one. Rows that are merely
+// numbered 1, 2, 3 ... are left alone.
+function withQuantityColumn(lines: string[]) {
+  const { start, end } = itemsSectionBounds(lines);
+  const leadingCount = /^\s*(\d{1,2})\s+(?=\p{L}{2})(?!(?:st|kg|cl|x)\b)/iu;
+  const priced = lines.map((line, index) => ({ line, index })).filter(({ line, index }) => index >= start && index < end
+    && /\p{L}{2}/u.test(line) && /\d[,.]\d{2}\s*(?:kr|sek)?\s*$/i.test(line) && !metadataLineWords.test(line) && !nonItemAdjustmentWords.test(line)
+    && !negativeAmount.test(line) && !isDateTimeLine(line) && !/^\s*[+-]/.test(line));
+  const counted = priced.filter(({ line }) => leadingCount.test(line));
+  // On a one-row receipt ("2 Meny Double Vegas 298.00") the number is far more often a count than a name.
+  if (!counted.length || (counted.length === 1 && priced.length > 1) || counted.length < priced.length * 0.75) return lines;
+  if (counted.length === 1 && amountCandidates(counted[0]!.line).length !== 1) return lines;
+  if (counted.length === 1 && /^\s*7\s*up\b/i.test(counted[0]!.line)) return lines;
+  const counts = counted.map(({ line }) => Number(leadingCount.exec(line)![1]));
+  if (counts.every((count, index) => count === index + 1) || counts.some((count) => count < 1 || count > 20)) return lines;
+  const rows = new Set(counted.map(({ index }) => index));
+  return lines.map((line, index) => rows.has(index) ? line.replace(leadingCount, "$1 x ") : line);
+}
+
+// Several readings of the same text are possible; the receipt itself says which one is right, because
+// the items minus discounts must add up to the printed total. The plain reading is kept unless another
+// one reconciles and it does not.
+function expectedItemSums(lines: string[], totalOre: number) {
+  const { end } = itemsSectionBounds(lines);
+  const lineOre = (line: string) => Math.round((amountCandidates(line).at(-1) ?? 0) * 100);
+  const discounts = lines.map((line, index) => ({ ore: nonItemAdjustmentWords.test(line) || negativeAmount.test(line) ? lineOre(line) : 0, index }));
+  const discountTotals = [0, discounts.reduce((sum, item) => sum + item.ore, 0), discounts.filter((item) => item.index < end).reduce((sum, item) => sum + item.ore, 0)];
+  const rounding = lineOre(lines.find((line) => roundingLine.test(line)) ?? "");
+  return discountTotals.flatMap((discount) => [0, rounding, -rounding].map((ore) => totalOre + discount + ore));
+}
+
 function receiptItemsWithArithmeticRepair(lines: string[], total: number | null) {
-  const original = receiptItems(lines);
+  const counted = withQuantityColumn(lines);
+  const original = receiptItems(counted);
   if (total === null) return original;
-  const repairedLines = repairedAmbiguousItemLines(lines);
-  if (repairedLines.every((line, index) => line === lines[index])) return original;
-  const repaired = receiptItems(repairedLines);
-  const discountOre = lines
-    .filter((line) => nonItemAdjustmentWords.test(line))
-    .reduce((sum, line) => sum + Math.round((amountCandidates(line).at(-1) ?? 0) * 100), 0);
-  const totalOre = Math.round(total * 100);
-  const expectedItemTotalsOre = [totalOre, totalOre + discountOre];
-  const deltaOre = (items: ReturnType<typeof receiptItems>) => Math.min(...expectedItemTotalsOre.map((expected) =>
-    Math.abs(items.reduce((sum, item) => sum + Math.round(Number(item.amount) * 100), 0) - expected)));
-  const originalDeltaOre = deltaOre(original);
-  const repairedDeltaOre = deltaOre(repaired);
-  return repairedDeltaOre <= 1 && repairedDeltaOre < originalDeltaOre ? repaired : original;
+  const expected = expectedItemSums(lines, Math.round(total * 100));
+  const deltaOre = (items: ReturnType<typeof receiptItems>) => {
+    const sum = items.reduce((value, item) => value + Math.round(Number(item.amount) * 100), 0);
+    return Math.min(...expected.map((value) => Math.abs(sum - value)));
+  };
+  if (deltaOre(original) <= 1) return original;
+  const repairedLines = repairedAmbiguousItemLines(counted);
+  const readings = [
+    () => receiptItems(counted, true),
+    () => receiptItems(repairedLines),
+    () => receiptItems(repairedLines, true),
+    // "Logi Superior 1 795,00" is 1795 kr, not a product called "Logi Superior 1".
+    () => receiptItems(counted, true, true),
+    // A tip printed among the rows and included in the total.
+    () => receiptItems(counted, true, false, true),
+    () => receiptItems(counted, true, true, true),
+    // The price column holds unit prices rather than row totals. Never for rows already proven.
+    () => counted.some((line) => / à \d/.test(line)) ? original : receiptItems(counted, true).map((item) => ({ ...item, amount: (Number(item.amount) * item.quantity).toFixed(2) })),
+  ];
+  for (const read of readings) { const items = read(); if (deltaOre(items) <= 1) return items; }
+  return original;
 }
 
 function suggestedCategory(text: string): ReceiptSuggestion["category"] {
@@ -603,7 +823,26 @@ function suggestedCategory(text: string): ReceiptSuggestion["category"] {
   return "other";
 }
 
+// A screenshot of a payment in a bank app is not a receipt: one merchant, one amount, and around it
+// things like earned points and fees that must not become purchases.
+function parseBankAppScreenshot(text: string, now: Date): ReceiptSuggestion | null {
+  const markers = [/^dela kostnad|^\p{L}?dela kostnad/imu, /kontoutdrag/i, /betalning från/i, /revpoints|intjänade/i, /blockera framtida betalning/i];
+  if (markers.filter((marker) => marker.test(text)).length < 2) return null;
+  const lines = text.split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const index = lines.findIndex((line) => /^[-−–]\s?(?:\d{1,3}(?: \d{3})+|\d+)[,.]\d{2} ?(?:kr|sek)$/i.test(line));
+  if (index < 1) return null;
+  const amount = parseMoney(lines[index]!.replace(/[^\d,. ]/g, ""));
+  const title = lines[index - 1]!;
+  if (!amount || (title.match(/\p{L}/gu) || []).length < 2) return null;
+  const nearby = lines.slice(index, index + 3).join(" ");
+  const relative = /\bidag\b/i.test(nearby) ? 0 : /\big[åa]r(?![\p{L}])/iu.test(nearby) ? 1 : null;
+  const expenseDate = relative === null ? receiptDate(lines, now) : new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Stockholm" }).format(new Date(now.getTime() - relative * 86_400_000));
+  return { title: title.slice(0, 60), amount: amount.toFixed(2), expenseDate, category: suggestedCategory(title), items: [{ name: title.slice(0, 100), quantity: 1, amount: amount.toFixed(2) }] };
+}
+
 export function parseReceiptText(text: string, now = new Date()): ReceiptSuggestion {
+  const bankPayment = parseBankAppScreenshot(text, now);
+  if (bankPayment) return bankPayment;
   const lines = normalizedLines(text);
   const total = receiptTotal(lines);
   return {
@@ -693,10 +932,9 @@ function firstMatchingLineAmount(lines: string[], pattern: RegExp) {
 
 /** Receipt-specific semantic representation. Missing fields stay null and every extracted detail
  * retains the source line that justified it. All monetary values are integer öre. */
-export function parseStructuredReceipt(text: string, ocrConfidence = 0, now = new Date()): { receipt: StructuredReceipt; validation: ReceiptValidation } {
+export function parseStructuredReceipt(text: string, ocrConfidence = 0, now = new Date(), suggestion = parseReceiptText(text, now)): { receipt: StructuredReceipt; validation: ReceiptValidation } {
   const lines = normalizedLines(text);
   const rawLines = text.split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean);
-  const suggestion = parseReceiptText(text, now);
   const totalOre = amountCents(suggestion.amount);
   const timePattern = /(?:^|\s)([01]?\d|2[0-3])[:.]([0-5]\d)(?=\s|$)/;
   const timeLines = [
@@ -712,7 +950,7 @@ export function parseStructuredReceipt(text: string, ocrConfidence = 0, now = ne
   const pantTotal = firstMatchingLineAmount(lines, /\b(?:pant|returpack)\s*(?:totalt|summa)?\b/i);
 
   const discountLines = lines.flatMap((line, index) => {
-    if (!/(?:rabatt|kupong|coupon|kampanj|medlemspris)/i.test(line)) return [];
+    if (!/(?:rabatt|kupong|coupon|kampanj|medlemspris)/i.test(line) && !negativeAmount.test(line)) return [];
     const values = explicitMoneyValuesOre(line);
     if (!values.length) return [];
     return [{ label: line.replace(/[-−]?\s*\d[\d .]*[,.]\d{2}.*/, "").trim() || null, amountOre: Math.abs(values.at(-1)!), evidence: evidenceFor(lines, index) }];
@@ -775,10 +1013,15 @@ export function parseStructuredReceipt(text: string, ocrConfidence = 0, now = ne
     const amounts = explicitMoneyValuesOre(line).map(Math.abs);
     return [{ method: method.toLocaleLowerCase("sv-SE"), amountOre: amounts.at(-1) ?? null, evidence: evidenceFor(lines, index) }];
   });
+  // Cash totals are rounded to whole kronor on their own row; it can go either way.
+  const roundingOre = Math.abs(explicitMoneyValuesOre(lines.find((line) => roundingLine.test(line)) ?? "").at(-1) ?? 0);
   const itemSum = structuredItems.reduce((sum, item) => sum + (item.lineTotalOre ?? 0), 0);
   const discountSum = discountLines.reduce((sum, discount) => sum + (discount.amountOre ?? 0), 0);
   const calculatedTotal = structuredItems.length && structuredItems.every((item) => item.lineTotalOre !== null) ? itemSum - discountSum : null;
-  const arithmeticDeltaOre = calculatedTotal !== null && totalOre !== null ? calculatedTotal - totalOre : null;
+  const unroundedDeltaOre = calculatedTotal !== null && totalOre !== null ? calculatedTotal - totalOre : null;
+  // Rows that already add up to the total need no discount: the minus sign then belonged to something
+  // else, such as the "-448,54 kr" of a bank app or a discount that is already in the row price.
+  const arithmeticDeltaOre = unroundedDeltaOre !== null && itemSum === totalOre ? 0 : unroundedDeltaOre !== null && roundingOre && Math.abs(unroundedDeltaOre) === roundingOre ? 0 : unroundedDeltaOre;
   const duplicateCount = structuredItems.length - new Set(structuredItems.map((item) => `${normalizedItemName(item.normalizedName ?? "")}|${item.quantity}|${item.lineTotalOre}`)).size;
   const signals: ReceiptValidation["signals"] = [];
   if (totalOre === null) signals.push({ code: "missing_total", severity: "error" });
@@ -1557,10 +1800,32 @@ export async function recognizeReceipt(content: Buffer, cancelled?: AbortSignal)
     } catch { /* Original evidence or bundled Tesseract remains available. */ }
   }
   if (selectedResponse && interpreted) {
-    const { suggestion, confidence, structured } = interpreted;
+    const { confidence, text: evidenceText } = interpreted;
+    let { suggestion, structured } = interpreted;
+    let assist: { status: string; durationMs: number } | undefined;
+    if (receiptAssistUrl && structured.validation.signals.some((signal) => ["missing_total", "missing_items", "total_mismatch"].includes(signal.code))) {
+      const totalOre = amountCents(suggestion.amount);
+      const attempt = await askReceiptAssist(receiptAssistUrl, receiptAssistModel, content, {
+        ocrText: evidenceText, totalOre, expectedOre: totalOre === null ? [] : expectedItemSums(normalizedLines(evidenceText), totalOre),
+      }, cancelled);
+      assist = { status: attempt.status, durationMs: attempt.durationMs };
+      if (attempt.reading) {
+        const { rows, merchant } = attempt.reading;
+        // Date and category stay with the rules: the model was seen inventing dates.
+        suggestion = {
+          ...suggestion,
+          title: suggestion.title ?? merchant,
+          amount: attempt.reading.totalOre === null ? suggestion.amount : (attempt.reading.totalOre / 100).toFixed(2),
+          items: rows.map((row) => ({ name: row.name, quantity: row.quantity, amount: (row.amountOre / 100).toFixed(2) })),
+        };
+        structured = parseStructuredReceipt(evidenceText, confidence, undefined, suggestion);
+      }
+      logOcr({ scanId, stage: "assist", model: receiptAssistModel, status: attempt.status, durationMs: attempt.durationMs, items: attempt.reading?.rows.length });
+    }
+    if (cancelled?.aborted) throw new Error("Receipt scan cancelled");
     const total = amountCents(suggestion.amount);
     const itemTotal = suggestion.items.reduce((sum, item) => sum + itemCents(item), 0);
-    const needsReview = structured.validation.needsReview;
+    const needsReview = structured.validation.needsReview || assist?.status === "review";
     const successfulResponses = inferenceAttempts.flatMap((attempt) => attempt.response ? [attempt.response] : []);
     const result = {
       confidence,
@@ -1578,6 +1843,7 @@ export async function recognizeReceipt(content: Buffer, cancelled?: AbortSignal)
         used: true,
         retried: inferenceAttempts.length > 1,
       },
+      assist,
       needsReview,
       timings: {
         preprocessingMs: fallbackPreparationMs + successfulResponses.reduce((sum, response) => sum + Math.max(0, response.totalMs - response.inferenceMs - response.queueMs), 0),

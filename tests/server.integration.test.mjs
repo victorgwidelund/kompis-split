@@ -679,6 +679,42 @@ test("accounts, invitations, authorization, archive and audit preserve the ledge
     const scopedToForeignTrip = await request("/api/remind-unpaid", { method: "POST", cookie: memberCookie, body: { tripId: foreignTrip.payload.trip.id } });
     assert.equal(scopedToForeignTrip.response.status, 403, "the caller must not be able to scope a reminder to a trip they don't belong to");
 
+    // Group settings on the same trip, where Anna owes Victor exactly 100 kr: managers only, partial
+    // payments can be refused, and interest is dated instead of retroactive.
+    const settingsPath = `/api/trips/${reminderTripId}/settings`;
+    const memberCannotChangeSettings = await request(settingsPath, { method: "PATCH", cookie: memberCookie, body: { interestEnabled: true } });
+    assert.equal(memberCannotChangeSettings.response.status, 403);
+    const strictSettings = await request(settingsPath, { method: "PATCH", cookie: ownerCookie, body: { allowPartialPayments: false, interestEnabled: true } });
+    assert.equal(strictSettings.response.status, 200, JSON.stringify(strictSettings.payload));
+    assert.equal(strictSettings.payload.trip.allowPartialPayments, false);
+    assert.deepEqual(strictSettings.payload.trip.interest, { enabled: true, ratePercent: 1.45, graceDays: 30 });
+    assert.equal(strictSettings.payload.trip.settlements[0].amountCents, 10000, "switching interest on must not change today's debt");
+    const annaPays = (amount) => request(`/api/trips/${reminderTripId}/payments`, { method: "POST", cookie: memberCookie, body: { fromId: reminderAnnaParticipant.id, toId: reminderOwnerParticipant.id, amount } });
+    assert.equal((await annaPays("50")).response.status, 409, "partial payments are switched off");
+    // One year past the free period: 1.45 % of 100 kr.
+    await inspect.query("UPDATE trip_interest_periods SET started_on = started_on - 500 WHERE trip_id = $1", [reminderTripId]);
+    await inspect.query("UPDATE savings_rates SET valid_from = '2020-01-01'");
+    await inspect.query("UPDATE expenses SET created_at = created_at - interval '395 days' WHERE trip_id = $1", [reminderTripId]);
+    const grown = await request(`/api/trips/${reminderTripId}`, { cookie: ownerCookie });
+    assert.equal(grown.payload.trip.settlements[0].amountCents, 10145);
+    assert.equal(grown.payload.trip.settlements[0].interestCents, 145);
+    const relaxedSettings = await request(settingsPath, { method: "PATCH", cookie: ownerCookie, body: { allowPartialPayments: true, interestEnabled: false } });
+    assert.equal(relaxedSettings.payload.trip.interest.enabled, false);
+    assert.equal(relaxedSettings.payload.trip.settlements[0].amountCents, 10145, "accrued interest stays when it is switched off");
+    const partialPayment = await annaPays("51,45");
+    assert.equal(partialPayment.response.status, 201, JSON.stringify(partialPayment.payload));
+    assert.equal(partialPayment.payload.trip.settlements[0].amountCents, 5000);
+    const owedDashboard = await request("/api/dashboard", { cookie: ownerCookie });
+    assert.ok(owedDashboard.payload.remindableCents >= 5000, "money owed to Victor must be remindable whatever the net balance is");
+    const debtorDashboard = await request("/api/dashboard", { cookie: memberCookie });
+    assert.equal(debtorDashboard.payload.remindableCents, 0);
+    const memberCannotSetRate = await request("/api/admin/savings-rate", { method: "POST", cookie: memberCookie, body: { ratePercent: "3" } });
+    assert.equal(memberCannotSetRate.response.status, 403);
+    const invalidRate = await request("/api/admin/savings-rate", { method: "POST", cookie: ownerCookie, body: { ratePercent: "" } });
+    assert.equal(invalidRate.response.status, 400);
+    const newRate = await request("/api/admin/savings-rate", { method: "POST", cookie: ownerCookie, body: { ratePercent: "1,50" } });
+    assert.equal(newRate.payload.savingsRatePercent, 1.5);
+
     // Push notifications: subscribe, confirm the row landed, toggle the account-level setting off
     // and back on, then unsubscribe and confirm the row is gone. No VAPID keys are configured for
     // this test process, so sendPushToUser stays a no-op throughout (already exercised implicitly by
@@ -860,7 +896,7 @@ test("accounts, invitations, authorization, archive and audit preserve the ledge
   assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM expense_receipts")).rows[0].count), 0);
   assert.equal((await verification.query("SELECT voided_at IS NOT NULL voided FROM expenses WHERE title = 'Middag uppdaterad'")).rows[0].voided, true);
   assert.ok((await verification.query("SELECT expense_date FROM expenses WHERE title = 'Middag uppdaterad'")).rows[0].expense_date);
-  assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM schema_migrations")).rows[0].count), 13);
+  assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM schema_migrations")).rows[0].count), 14);
   // 1 from "Middag på Kajen" + 1 from the Swedish-characters test quick tab ("Ångbåtsbryggan").
   assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM quick_tabs")).rows[0].count), 2);
   // "Erik Gäst" (claims below) + "Först Ansluten" (joined via the original first invite to prove it
