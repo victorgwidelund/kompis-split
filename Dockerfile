@@ -1,4 +1,4 @@
-FROM node:24.17.0-alpine3.23 AS build
+FROM node:24.24.0-alpine3.24 AS build
 WORKDIR /app
 RUN npm install --global pnpm@11.16.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json tsconfig.build.json eslint.config.js ./
@@ -8,7 +8,7 @@ COPY frontend ./frontend
 COPY public ./public
 RUN npm run build
 
-FROM node:24.17.0-alpine3.23
+FROM node:24.24.0-alpine3.24
 WORKDIR /app
 ARG APP_VERSION=dev
 ENV NODE_ENV=production APP_VERSION=$APP_VERSION

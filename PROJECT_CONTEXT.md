@@ -1,7 +1,7 @@
 # Kompis Split – levande projektkontext
 
 Senast uppdaterad: 2026-12-23
-Appversion: 1.34.0
+Appversion: 1.34.1
 Databasschema: migration 14
 
 Det här dokumentet är den korta tekniska minnesbilden för framtida utveckling. Det ska uppdateras i samma ändring när arkitektur, datamodell, drift, säkerhet, viktiga funktioner, releaser eller kända problem förändras. Lägg aldrig in lösenord, tokens, privata nycklar, riktiga telefonnummer, kvitton eller andra personuppgifter här.
@@ -164,6 +164,7 @@ En push till `main` bygger och publicerar `latest` samt en oföränderlig `sha-*
 
 ## Senaste utvecklingsstatus
 
+- Version 1.34.1 byter basbild från Node 24.17.0 till 24.24.0 på grund av CVE-2026-111497 (Brotli-avkodaren i Node, rättad i 24.22.1 och utnyttjad av angripare enligt CISA). Appen packar inte upp Brotli från besökare, så ingen känd väg in fanns. Ingen kod, inget schema och inga beroenden är ändrade.
 - Version 1.34.0 innehåller fyra saker:
   - **"Påminn om obetalt" gick inte att trycka på.** Dekorcirkeln `.hero-stat::after` låg ovanpå knappen och fångade tryck; den är dessutom `content-box` (`* { box-sizing }` träffar inte pseudoelement), alltså 236 px och inte 180. Uppmätt träffyta 0 % vid 360 px och 17 % vid 390 px. Nu `pointer-events: none` och egen rad. Knappen styrs av nya `remindableCents` i stället för `net > 0`, som dolde fordringar när man var skyldig mer någon annanstans och inte räknade snabbnotor.
   - **Delbetalningar per grupp** (`trips.allow_partial_payments`, förval på). Avstängt nekar servern belopp som är mer än 1 kr under skulden.
