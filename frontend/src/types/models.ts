@@ -69,6 +69,8 @@ export interface Participant {
   name: string;
   swishPhone: string | null;
   userId: number | null;
+  removedAt: string | null;
+  isOwner: boolean;
 }
 
 export interface Receipt {

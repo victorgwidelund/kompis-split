@@ -1,8 +1,8 @@
 # Kompis Split – levande projektkontext
 
-Senast uppdaterad: 2026-12-23
-Appversion: 1.34.1
-Databasschema: migration 14
+Senast uppdaterad: 2026-12-26
+Appversion: 1.35.0
+Databasschema: migration 15
 
 Det här dokumentet är den korta tekniska minnesbilden för framtida utveckling. Det ska uppdateras i samma ändring när arkitektur, datamodell, drift, säkerhet, viktiga funktioner, releaser eller kända problem förändras. Lägg aldrig in lösenord, tokens, privata nycklar, riktiga telefonnummer, kvitton eller andra personuppgifter här.
 
@@ -164,6 +164,7 @@ En push till `main` bygger och publicerar `latest` samt en oföränderlig `sha-*
 
 ## Senaste utvecklingsstatus
 
+- Version 1.35.0 låter gruppens ägare/admin ta bort medlemmar (`DELETE /api/trips/:id/participants/:id`). Raden i `participants` ligger kvar med `removed_at`, eftersom utgifter och betalningar pekar på den; åtkomsten i `trip_access` tas bort och gruppens inbjudningslänkar återkallas. Kräver saldo 0 och gäller aldrig ägaren. Borttagna kan inte läggas på nya utgifter men får vara kvar på gamla, och syns i saldon om en gammal utgift ändras så att de inte är kvitt. Läggs de till igen, eller går med via ny länk, återaktiveras samma rad.
 - Version 1.34.1 byter basbild från Node 24.17.0 till 24.24.0 på grund av CVE-2026-111497 (Brotli-avkodaren i Node, rättad i 24.22.1 och utnyttjad av angripare enligt CISA). Appen packar inte upp Brotli från besökare, så ingen känd väg in fanns. Ingen kod, inget schema och inga beroenden är ändrade.
 - Version 1.34.0 innehåller fyra saker:
   - **"Påminn om obetalt" gick inte att trycka på.** Dekorcirkeln `.hero-stat::after` låg ovanpå knappen och fångade tryck; den är dessutom `content-box` (`* { box-sizing }` träffar inte pseudoelement), alltså 236 px och inte 180. Uppmätt träffyta 0 % vid 360 px och 17 % vid 390 px. Nu `pointer-events: none` och egen rad. Knappen styrs av nya `remindableCents` i stället för `net > 0`, som dolde fordringar när man var skyldig mer någon annanstans och inte räknade snabbnotor.

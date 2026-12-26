@@ -5,6 +5,15 @@ export interface NewsEntry { id: string; date: string; title: string; items: str
 
 export const newsEntries: NewsEntry[] = [
   {
+    id: "2026-12-26-ta-bort-medlem",
+    date: "26 december 2026",
+    title: "Ta bort någon ur en grupp",
+    items: [
+      "Gruppens ägare kan nu ta bort medlemmar: öppna Personer, tryck på personen och välj Ta bort ur gruppen.",
+      "Personen måste vara kvitt först. Gamla utgifter ligger kvar, och det går att lägga till personen igen.",
+    ],
+  },
+  {
     id: "2026-12-23-betala-en-del",
     date: "23 december 2026",
     title: "Betala en del, och smartare kvitton",

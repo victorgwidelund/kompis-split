@@ -345,9 +345,12 @@ async function requireRecordWriteAccess(tripId: number, userId: number, createdB
   }
 }
 
-async function assertTripParticipant(tripId: number, participantId: number) {
-  const person = await db.prepare("SELECT id FROM participants WHERE id = ? AND trip_id = ?").get(participantId, tripId);
+// Someone removed from the group can stay on what they already are part of (alreadyIncluded), but can
+// not be added to anything new.
+async function assertTripParticipant(tripId: number, participantId: number, alreadyIncluded: number[] = []) {
+  const person = await db.prepare("SELECT id, name, removed_at FROM participants WHERE id = ? AND trip_id = ?").get<any>(participantId, tripId);
   if (!person) throw new Error("En vald deltagare tillhör inte gruppen");
+  if (person.removed_at && !alreadyIncluded.includes(participantId)) throw new HttpError(409, `${person.name} är inte längre med i gruppen`);
 }
 
 async function savingsRates() {
@@ -392,8 +395,10 @@ async function loadTrip(id: number, userId: number) {
   if (!trip || trip.deleted_at || Boolean(trip.is_demo) !== inDemoMode()) return null;
   const role = await requireAccess(id, userId);
   const participantRows = await db.prepare("SELECT * FROM participants WHERE trip_id = ? ORDER BY id").all<any>(id);
+  const ownerIds = new Set((await db.prepare("SELECT user_id FROM trip_access WHERE trip_id = ? AND role = 'owner'").all<any>(id)).map((row) => Number(row.user_id)));
   const participants = participantRows.map((person) => ({
     id: person.id, name: person.name, swishPhone: person.swish_phone, userId: person.user_id,
+    removedAt: person.removed_at, isOwner: person.user_id !== null && ownerIds.has(Number(person.user_id)),
   }));
   const expenseRows = await db.prepare("SELECT * FROM expenses WHERE trip_id = ? AND voided_at IS NULL ORDER BY expense_date DESC NULLS LAST, id DESC").all<any>(id);
   // Fetch shares and receipts for the whole trip in two queries instead of two-per-expense (N+1).
@@ -446,7 +451,7 @@ async function dashboard(userId: number) {
   const demoMode = inDemoMode();
   const rows = await db.prepare(`
     SELECT t.*, ta.role,
-      (SELECT COUNT(*) FROM participants p WHERE p.trip_id = t.id) participant_count,
+      (SELECT COUNT(*) FROM participants p WHERE p.trip_id = t.id AND p.removed_at IS NULL) participant_count,
       (SELECT COALESCE(SUM(e.amount_cents), 0) FROM expenses e WHERE e.trip_id = t.id AND e.voided_at IS NULL) total_cents
     FROM trip_access ta JOIN trips t ON t.id = ta.trip_id
     WHERE ta.user_id = ? AND t.deleted_at IS NULL AND t.is_demo = ?
@@ -659,12 +664,12 @@ async function unpaidRemindersFor(creditorUserId: number, scopeTripId?: number) 
     ? await db.prepare(`
         SELECT DISTINCT t.id, t.name, t.archived_at FROM trips t
         JOIN participants p ON p.trip_id = t.id
-        WHERE t.deleted_at IS NULL AND t.is_demo = FALSE AND p.user_id = ? AND t.id = ?
+        WHERE t.deleted_at IS NULL AND t.is_demo = FALSE AND p.removed_at IS NULL AND p.user_id = ? AND t.id = ?
       `).all<any>(creditorUserId, scopeTripId)
     : await db.prepare(`
         SELECT DISTINCT t.id, t.name, t.archived_at FROM trips t
         JOIN participants p ON p.trip_id = t.id
-        WHERE t.deleted_at IS NULL AND t.is_demo = FALSE AND p.user_id = ?
+        WHERE t.deleted_at IS NULL AND t.is_demo = FALSE AND p.removed_at IS NULL AND p.user_id = ?
       `).all<any>(creditorUserId);
   for (const trip of trips) {
     const participantRows = await db.prepare("SELECT id, name, user_id FROM participants WHERE trip_id = ?").all<any>(trip.id);
@@ -746,7 +751,7 @@ async function joinInvitationRecords(invitation: any, userId: number) {
   if (!changed.changes) throw new HttpError(409, "Inbjudan har redan använts fullt ut eller gått ut");
   await db.prepare("INSERT INTO trip_access (trip_id, user_id, role) VALUES (?, ?, 'member')").run(invitation.trip_id, userId);
   const user = await db.prepare("SELECT * FROM users WHERE id = ?").get<any>(userId);
-  await db.prepare("INSERT INTO participants (trip_id, name, swish_phone, user_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING").run(invitation.trip_id, user.display_name, user.swish_phone, userId);
+  await db.prepare("INSERT INTO participants (trip_id, name, swish_phone, user_id) VALUES (?, ?, ?, ?) ON CONFLICT (trip_id, user_id) WHERE user_id IS NOT NULL DO UPDATE SET removed_at = NULL, removed_by = NULL").run(invitation.trip_id, user.display_name, user.swish_phone, userId);
   await db.prepare("INSERT INTO contacts (owner_user_id, contact_user_id) VALUES (?, ?) ON CONFLICT DO NOTHING").run(invitation.invited_by, userId);
   await db.prepare("INSERT INTO contacts (owner_user_id, contact_user_id) VALUES (?, ?) ON CONFLICT DO NOTHING").run(userId, invitation.invited_by);
   await audit(userId, invitation.trip_id, "invitation.joined", "invitation", invitation.id);
@@ -1798,7 +1803,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     const updatedTrip = await loadTrip(tripId, user.id);
     // Interest costs people money, so everyone in the group is told when it is switched on or off.
     if (interestChanged && updatedTrip) for (const participant of updatedTrip.participants) {
-      if (!participant.userId || participant.userId === user.id) continue;
+      if (!participant.userId || participant.userId === user.id || participant.removedAt) continue;
       void sendPushToUser(participant.userId, {
         title: body.interestEnabled ? "Ränta påslagen" : "Ränta avstängd",
         body: body.interestEnabled ? `Skulder äldre än ${interestGraceDays} dagar i ${updatedTrip.name} växer nu med sparränta` : `Skulderna i ${updatedTrip.name} växer inte längre`,
@@ -1852,7 +1857,7 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
       const account = await db.prepare("SELECT * FROM users WHERE id = ?").get<any>(Number(body.userId));
       if (!account) throw new Error("Användaren finns inte");
       await db.prepare("INSERT INTO trip_access (trip_id, user_id, role) VALUES (?, ?, 'member') ON CONFLICT DO NOTHING").run(tripId, account.id);
-      await db.prepare("INSERT INTO participants (trip_id, name, swish_phone, user_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING").run(tripId, account.display_name, account.swish_phone, account.id);
+      await db.prepare("INSERT INTO participants (trip_id, name, swish_phone, user_id) VALUES (?, ?, ?, ?) ON CONFLICT (trip_id, user_id) WHERE user_id IS NOT NULL DO UPDATE SET removed_at = NULL, removed_by = NULL").run(tripId, account.display_name, account.swish_phone, account.id);
       await db.prepare("INSERT INTO contacts (owner_user_id, contact_user_id) VALUES (?, ?) ON CONFLICT DO NOTHING").run(user.id, account.id);
     } else {
       await db.prepare("INSERT INTO participants (trip_id, name, swish_phone) VALUES (?, ?, ?)").run(tripId, cleanText(body.name, "Namn", 60), normalizePhone(body.swishPhone));
@@ -1861,6 +1866,28 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     const updatedTrip = await loadTrip(tripId, user.id);
     if (body.userId && Number(body.userId) !== user.id) void sendPushToUser(Number(body.userId), { title: "Ny grupp", body: `Du lades till i ${updatedTrip?.name || "en grupp"}`, url: `/#trip-${tripId}` }).catch(() => undefined);
     return json(response, 201, { trip: updatedTrip });
+  }
+  match = url.pathname.match(/^\/api\/trips\/(\d+)\/participants\/(\d+)$/);
+  if (request.method === "DELETE" && match) {
+    const tripId = Number(match[1]); const participantId = Number(match[2]);
+    await requireAccess(tripId, user.id, ["owner", "admin"]); await requireActiveTrip(tripId);
+    const removed = await db.transaction(async () => {
+      await db.prepare("SELECT id FROM trips WHERE id = ? FOR UPDATE").get(tripId);
+      const person = await db.prepare("SELECT * FROM participants WHERE id = ? AND trip_id = ? AND removed_at IS NULL FOR UPDATE").get<any>(participantId, tripId);
+      if (!person) throw new HttpError(404, "Personen finns inte i gruppen");
+      const trip = await loadTrip(tripId, user.id);
+      if (trip?.participants.find((item) => item.id === participantId)?.isOwner) throw new HttpError(409, "Gruppens ägare kan inte tas bort");
+      const balance = Number(trip?.balances[participantId] || 0);
+      if (balance !== 0) throw new HttpError(409, balance < 0 ? `${person.name} är skyldig ${formatSek(-balance)}. Gör upp det först.` : `${person.name} ska få tillbaka ${formatSek(balance)}. Gör upp det först.`);
+      await db.prepare("UPDATE participants SET removed_at = CURRENT_TIMESTAMP, removed_by = ? WHERE id = ?").run(user.id, participantId);
+      if (person.user_id) await db.prepare("DELETE FROM trip_access WHERE trip_id = ? AND user_id = ?").run(tripId, person.user_id);
+      // Group links are shared with everybody and work many times, so an old one would let them back in.
+      await db.prepare("UPDATE invitations SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP) WHERE trip_id = ?").run(tripId);
+      await audit(user.id, tripId, "participant.removed", "participant", participantId);
+      return { userId: person.user_id === null ? null : Number(person.user_id), tripName: trip?.name };
+    });
+    if (removed.userId && removed.userId !== user.id) void sendPushToUser(removed.userId, { title: "Du är inte längre med", body: `Du togs bort från ${removed.tripName}`, url: "/" }).catch(() => undefined);
+    return json(response, 200, { trip: await loadTrip(tripId, user.id) });
   }
   match = url.pathname.match(/^\/api\/trips\/(\d+)\/expenses$/);
   if (request.method === "POST" && match) {
@@ -1892,7 +1919,8 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
   match = url.pathname.match(/^\/api\/trips\/(\d+)\/payments$/);
   if (request.method === "POST" && match) {
     const tripId = Number(match[1]); const role = await requireAccess(tripId, user.id); await requireActiveTrip(tripId); const body = await readJson(request);
-    const fromId = Number(body.fromId); const toId = Number(body.toId); await assertTripParticipant(tripId, fromId); await assertTripParticipant(tripId, toId);
+    const fromId = Number(body.fromId); const toId = Number(body.toId); // A removed person can still owe or be owed if an old expense was changed afterwards; that must be payable.
+    await assertTripParticipant(tripId, fromId, [fromId]); await assertTripParticipant(tripId, toId, [toId]);
     if (fromId === toId) throw new Error("Betalare och mottagare måste vara olika");
     // Only the payer or the recipient marks their own payment. Group admins keep the ability because
     // guests have no account and could otherwise never be marked as paid.
@@ -2032,12 +2060,13 @@ async function handleApi(request: IncomingMessage, response: ServerResponse, url
     await requireActiveTrip(expense.trip_id);
     const body = await readJson(request);
     const payerId = Number(body.payerId);
-    await assertTripParticipant(expense.trip_id, payerId);
+    const included = [Number(expense.payer_id), ...(await db.prepare("SELECT participant_id FROM expense_shares WHERE expense_id = ?").all<any>(expense.id)).map((row) => Number(row.participant_id))];
+    await assertTripParticipant(expense.trip_id, payerId, included);
     const amountCents = parseAmount(body.amount);
     const entries: Array<{ participantId: number; value: unknown }> = Array.isArray(body.entries)
       ? body.entries.map((entry: any) => ({ participantId: Number(entry.participantId), value: entry.value }))
       : [];
-    await Promise.all(entries.map((entry) => assertTripParticipant(expense.trip_id, entry.participantId)));
+    await Promise.all(entries.map((entry) => assertTripParticipant(expense.trip_id, entry.participantId, included)));
     if (new Set(entries.map((entry) => entry.participantId)).size !== entries.length) throw new Error("Varje deltagare får bara finnas en gång");
     const splitMode = String(body.splitMode || "equal");
     const amounts = calculateShares(amountCents, splitMode, entries);

@@ -474,6 +474,16 @@ export async function applyMigrations(): Promise<void> {
       "INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
       [14, "partial-payments-and-interest"],
     );
+    // Removing someone from a group keeps their row: old expenses and payments still point at it, and
+    // the ledger must read the same afterwards. removed_at only hides them and ends their access.
+    await client.query(`
+      ALTER TABLE participants ADD COLUMN IF NOT EXISTS removed_at TIMESTAMPTZ;
+      ALTER TABLE participants ADD COLUMN IF NOT EXISTS removed_by BIGINT REFERENCES users(id);
+    `);
+    await client.query(
+      "INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
+      [15, "removed-participants"],
+    );
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");

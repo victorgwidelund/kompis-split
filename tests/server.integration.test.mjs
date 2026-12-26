@@ -715,6 +715,33 @@ test("accounts, invitations, authorization, archive and audit preserve the ledge
     const newRate = await request("/api/admin/savings-rate", { method: "POST", cookie: ownerCookie, body: { ratePercent: "1,50" } });
     assert.equal(newRate.payload.savingsRatePercent, 1.5);
 
+    // Removing someone: managers only, never the owner, only when square, and the ledger stays intact.
+    const annaPath = `/api/trips/${reminderTripId}/participants/${reminderAnnaParticipant.id}`;
+    assert.equal((await request(annaPath, { method: "DELETE", cookie: memberCookie, body: {} })).response.status, 403);
+    const inDebt = await request(annaPath, { method: "DELETE", cookie: ownerCookie, body: {} });
+    assert.equal(inDebt.response.status, 409); assert.match(inDebt.payload.error, /skyldig/);
+    assert.equal((await request(`/api/trips/${reminderTripId}/participants/${reminderOwnerParticipant.id}`, { method: "DELETE", cookie: ownerCookie, body: {} })).response.status, 409, "the owner stays");
+    assert.equal((await annaPays("50")).payload.trip.settlements.length, 0);
+    const oldLink = await request(`/api/trips/${reminderTripId}/invitations`, { method: "POST", cookie: ownerCookie, body: {} });
+    const beforeRemoval = await request(`/api/trips/${reminderTripId}`, { cookie: ownerCookie });
+    const removal = await request(annaPath, { method: "DELETE", cookie: ownerCookie, body: {} });
+    assert.equal(removal.response.status, 200, JSON.stringify(removal.payload));
+    assert.ok(removal.payload.trip.participants.find((item) => item.id === reminderAnnaParticipant.id).removedAt);
+    assert.deepEqual([removal.payload.trip.balances, removal.payload.trip.totalCents], [beforeRemoval.payload.trip.balances, beforeRemoval.payload.trip.totalCents]);
+    assert.equal((await request(`/api/trips/${reminderTripId}`, { cookie: memberCookie })).response.status, 403, "access ends");
+    assert.equal((await request("/api/invitations/join", { method: "POST", cookie: memberCookie, body: { token: oldLink.payload.invitation.token } })).response.status, 404, "an old link must not let them back in");
+    assert.equal((await request(annaPath, { method: "DELETE", cookie: ownerCookie, body: {} })).response.status, 404);
+    const split = (ids) => ({ splitMode: "equal", entries: ids.map((participantId) => ({ participantId, value: 1 })) });
+    const onNewExpense = await request(`/api/trips/${reminderTripId}/expenses`, { method: "POST", cookie: ownerCookie, body: { title: "Ny", amount: "10", payerId: reminderOwnerParticipant.id, category: "other", ...split([reminderOwnerParticipant.id, reminderAnnaParticipant.id]) } });
+    assert.equal(onNewExpense.response.status, 409);
+    const oldExpenseId = removal.payload.trip.expenses[0].id;
+    const editOld = await request(`/api/expenses/${oldExpenseId}`, { method: "PATCH", cookie: ownerCookie, body: { title: "Hytta 2", amount: "200", payerId: reminderOwnerParticipant.id, category: "stay", ...split([reminderOwnerParticipant.id, reminderAnnaParticipant.id]) } });
+    assert.equal(editOld.response.status, 200, JSON.stringify(editOld.payload));
+    const addedBack = await request(`/api/trips/${reminderTripId}/participants`, { method: "POST", cookie: ownerCookie, body: { userId: registration.payload.user.id } });
+    assert.equal(addedBack.payload.trip.participants.filter((item) => item.userId === registration.payload.user.id).length, 1, "the same row comes back");
+    assert.equal(addedBack.payload.trip.participants.find((item) => item.id === reminderAnnaParticipant.id).removedAt, null);
+    assert.equal((await request(`/api/trips/${reminderTripId}`, { cookie: memberCookie })).response.status, 200);
+
     // Push notifications: subscribe, confirm the row landed, toggle the account-level setting off
     // and back on, then unsubscribe and confirm the row is gone. No VAPID keys are configured for
     // this test process, so sendPushToUser stays a no-op throughout (already exercised implicitly by
@@ -880,8 +907,8 @@ test("accounts, invitations, authorization, archive and audit preserve the ledge
 
   const verification = new pg.Client({ connectionString: databaseUrl.toString() });
   await verification.connect();
-  assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM audit_log WHERE action = 'expense.updated'")).rows[0].count), 1);
-  const revision = (await verification.query("SELECT payload_json FROM audit_log WHERE action = 'expense.updated'")).rows[0].payload_json;
+  assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM audit_log WHERE action = 'expense.updated'")).rows[0].count), 2, "one ordinary edit and one of an expense with a removed member");
+  const revision = (await verification.query("SELECT payload_json FROM audit_log WHERE action = 'expense.updated' ORDER BY id")).rows[0].payload_json;
   assert.equal(Number(revision.previous.amountCents), 10001);
   assert.deepEqual(revision.previous.shares.map((share) => Number(share.amountCents)), [5001, 5000]);
   // 1 from the original "Middag uppdaterad" void + 1 from voiding the comma-decimal regression
@@ -896,7 +923,7 @@ test("accounts, invitations, authorization, archive and audit preserve the ledge
   assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM expense_receipts")).rows[0].count), 0);
   assert.equal((await verification.query("SELECT voided_at IS NOT NULL voided FROM expenses WHERE title = 'Middag uppdaterad'")).rows[0].voided, true);
   assert.ok((await verification.query("SELECT expense_date FROM expenses WHERE title = 'Middag uppdaterad'")).rows[0].expense_date);
-  assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM schema_migrations")).rows[0].count), 14);
+  assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM schema_migrations")).rows[0].count), 15);
   // 1 from "Middag på Kajen" + 1 from the Swedish-characters test quick tab ("Ångbåtsbryggan").
   assert.equal(Number((await verification.query("SELECT COUNT(*) count FROM quick_tabs")).rows[0].count), 2);
   // "Erik Gäst" (claims below) + "Först Ansluten" (joined via the original first invite to prove it

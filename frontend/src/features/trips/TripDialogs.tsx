@@ -26,7 +26,7 @@ export function PersonDialog({ open, trip, onClose, onSaved, notify }: { open: b
       void request.then((payload) => { if (requestId !== searchRequestId.current) return; setResults(payload.users); setHeading(payload.heading); });
     }, 250);
   };
-  const added = new Set(trip.participants.map((participant) => participant.userId).filter(Boolean)); const available = results.filter((user) => !added.has(user.id));
+  const added = new Set(trip.participants.filter((participant) => !participant.removedAt).map((participant) => participant.userId).filter(Boolean)); const available = results.filter((user) => !added.has(user.id));
   // Deliberately does not close after a successful add -- adding a whole group one person at a
   // time used to mean reopening this dialog from scratch for every single friend. It now stays
   // open so the next search or guest entry is ready immediately; the user closes it when done.
